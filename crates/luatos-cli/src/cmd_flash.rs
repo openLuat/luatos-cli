@@ -78,8 +78,10 @@ pub(crate) fn tail_log_after_flash(soc: &str, port: &str, timeout_secs: u64, for
             Box::new(move |data| {
                 if let Ok(mut dec) = decoder.lock() {
                     if let Some(ref mut soc_dec) = *dec {
-                        for entry in soc_dec.feed(data) {
-                            let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
+                        for frame in soc_dec.feed_frames(data) {
+                            if let luatos_log::SocFrame::Log(entry, _) = frame {
+                                let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
+                            }
                         }
                     }
                 }
@@ -113,17 +115,10 @@ pub(crate) fn tail_log_after_flash(soc: &str, port: &str, timeout_secs: u64, for
             true, // RDA8910 log 口需要 DTR/RTS 拉高
         )?;
     } else {
-        let dispatcher = luatos_log::LogDispatcher::default_parsers();
         let fmt = *format;
-        luatos_serial::stream_log_lines(
-            &log_port,
-            log_baud,
-            stop,
-            Box::new(move |line| {
-                let entry = dispatcher.parse(line);
-                let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
-            }),
-        )?;
+        cmd_log::stream_mixed_logs(&log_port, log_baud, stop, None, move |entry| {
+            let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
+        })?;
     }
 
     Ok(())

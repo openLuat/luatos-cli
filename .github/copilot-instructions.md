@@ -27,7 +27,7 @@ Linux requires `libudev-dev` and `pkg-config` for serial port support.
 
 ## Architecture
 
-Cargo workspace with 12 crates — `luatos-cli` is the binary entry point, the rest are library crates:
+Cargo workspace with 11 crates — `luatos-cli` is the binary entry point, the rest are library crates:
 
 - **luatos-cli** — Binary entry point. Clap-based CLI with nested subcommands (`serial`, `soc`, `flash`, `log`, `project`, `build`, `resource`, `device`, `doctor`, `fota`, `guide`, `trun`, `hzv`, `version`). Owns the global `--format text|json|jsonl` flag and progress display; main logic split into `cmd_*.rs` modules.
 - **luatos-flash** — Flash protocols for BK7258 (Air8101), XT804 (Air6208/Air101), CCM4211 (Air1601...), EC718 (Air780/Air8000), Air6201 external SPI. `raw.rs::RawChip::from_family` is the single `ChipFamily → raw 协议` mapping.
@@ -38,7 +38,6 @@ Cargo workspace with 12 crates — `luatos-cli` is the binary entry point, the r
 - **luatos-project** — Project scaffolding, `luatos-project.toml` config, LuaTools INI import (`import.rs`), Lua dependency analysis (`lua_deps.rs`).
 - **luatos-resource** — Firmware resource manifest fetching and downloading from CDN, with SHA256 verification and download callbacks.
 - **luatos-log** — Log parsing framework built around the `LogParser` trait. Includes `LuatosParser`, `BootLogParser`, `SocLogDecoder`. `LogDispatcher` tries parsers in registration order.
-- **luatos-log-ffi** — C ABI cdylib exposing SOC log decoding to Python/C/Go.
 - **luatos-testcase** — testcase parsing/discovery and script.bin building for `trun` (path crate, lib only).
 - **luatos-hzv** — HZV v1 video container conversion/verification, backing the independent `hzv` subcommand.
 

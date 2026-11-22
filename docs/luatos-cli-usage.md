@@ -13,7 +13,7 @@ luatos-cli 是合宙 LuatOS 的命令行工具集,覆盖**刷机、日志查看�
 
 1. **LuaTools 资源下载**(推荐):打开 LuaTools,使用资源下载功能获取最新版 luatos-cli;
 2. **备用下载地址**:[合宙资源站-LuatOS-CLI](https://cdn18.luatos.com/files/public/luatos-cli/){:target="_blank"};
-3. **GitHub Releases**:[github.com/wendal/luatos-cli/releases](https://github.com/wendal/luatos-cli/releases){:target="_blank"}(含各平台预编译包与 C 共享库);
+3. **GitHub Releases**:[github.com/wendal/luatos-cli/releases](https://github.com/wendal/luatos-cli/releases){:target="_blank"}(含各平台 luatos-cli 预编译包);
 4. **源码构建**(需要 Rust 环境):
 
    ```bash

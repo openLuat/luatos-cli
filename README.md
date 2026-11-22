@@ -20,7 +20,7 @@ LuatOS 命令行工具集（纯 Rust）——刷机、日志、项目管理、�
 - **脚本下载容量检查**：脚本下载前按 SOC 的 `rom.fs.script.size`（KB，按 1024 字节换算）检查最终镜像大小，覆盖目录编译、`flash script --bin` 和全量刷机中的独立脚本镜像；BK7258 / XT804 同时检查对齐后的写入长度。镜像超限或 SOC 未声明脚本容量时直接报错，不继续下载。
 - **trun 单点调试**：`trun <name> --soc base.soc --port COM6` 一站式完成 testcase 合成 → 刷机 → 抓日志 → 关键字校验，取代 luatos-autotest-v2 在开发期的临时合成
 - **刷机链路零临时文件**：脚本编译、ctx.json 合入、XT804 文件系统合并全部在内存完成；`flash run/script/test`、`flash flash-fs` 与 `trun` 默认不再创建每次运行的临时目录/文件；luac 与 mklfs 均为进程内静态链接，不释放 helper 或启动子进程，详见 [刷机链路零临时文件设计](docs/in-memory-flash-pipeline.md)
-- **日志系统**：文本 / 二进制日志查看、录制、解析，支持智能诊断；`--port auto` 按 USB 接口号自动识别 EC718 / RDA8910 的 log 口；`log view-binary` 按实际打开的口选 0x7E（EC718 USB CDC）或 0xA5（CH340 / SOC UART），不因同机插着 4G USB 而误切协议
+- **日志系统**：文本 / 二进制日志查看、录制、解析，支持智能诊断；`--port auto` 按 USB 接口号自动识别 EC718 / RDA8910 的 log 口；`log view-binary` 按实际打开的口选 0x7E（EC718 USB CDC）或 0xA5（CH340 / SOC UART），不因同机插着 4G USB 而误切协议；Air160x / Air8101 日志口的 cmd=21 IP 包首包自动生成 PCAPNG，保留网卡与 RX/TX，支持 `--no-pcap` / `--pcap-dir`，详见 [日志口 IP 抓包](docs/netdrv-ip-capture.md)
 - **项目与构建**：项目向导、配置管理、Lua 依赖分析、luac/LuaDB 构建
 - **AI 友好输出**：全局 `--format text|json|jsonl`
 - **HZV 视频转换**：`hzv probe/convert/verify`，兼容 AirMaster HZV v1，支持 MJPEG + MP3/PCM、分辨率/帧率调整、画面适配、音视频交错索引与 CRC32 校验；Rust 原生封装，发布包自带 FFmpeg，运行时无需安装 Python/FFmpeg，详见 [HZV 使用说明](docs/hzv.md)
@@ -107,25 +107,6 @@ luatos-cli flash dump --soc LuatOS-SoC_V1001_Air8609W_1.soc --port auto --partit
 
 详见 [D126](docs/models/d126.md)。
 
-## C 共享库 (luatos-log-ffi)
-
-SOC 日志解码同样以 C ABI 形式发布, 方便 Python (`ctypes`)、C/C++、Go (`cgo`)、C# (P/Invoke) 等语言直接消费. 与第三方 `pySoclogAnalyze` DLL 签名完全兼容 (含日志帧/命令帧双模式), 现有用户可**无感替换** DLL.
-
-```bash
-# C 示例
-gcc -O2 -std=c99 -I crates/luatos-log-ffi/include \
-    crates/luatos-log-ffi/examples/c/demo.c \
-    -L target/release -lluatos_log_ffi -o demo
-LD_LIBRARY_PATH=target/release ./demo
-
-# Python ctypes
-python3 crates/luatos-log-ffi/examples/python/demo_ctypes.py
-```
-
-从 [GitHub Releases](https://github.com/wendal/luatos-cli/releases) 下载预编译的 `luatos-log-ffi-<target>.{zip,tar.gz}` 包 (含 .dll/.so/.dylib + 头文件 + 示例), 4 个目标平台 (windows-msvc / linux-gnu / darwin x64+arm64) 全覆盖.
-
-详见 [docs/luatos-log-c-abi.md](docs/luatos-log-c-abi.md).
-
 ## 快速开始
 
 ```bash
@@ -173,6 +154,10 @@ luatos-cli log view --port auto --baud 921600
 
 # 二进制日志（Air1601/Air1602/Air1603/Air1604/EC718）
 luatos-cli log view-binary --port COM10 --baud 6000000 --probe
+
+# 日志口 IP 抓包：首条合法记录自动建立 PCAPNG（默认 ./pcap）
+luatos-cli log view --port COM11 --baud 2000000 --pcap-dir captures
+luatos-cli log record --port COM11 --output logs --no-pcap
 
 # Air1603 刷机（与 Air1601/1602 完全同路径，直接吃 .soc，无需 --chip）
 luatos-cli flash run --soc LuatOS-SoC_V1027_Air1603_101.soc --port COM10
@@ -311,10 +296,10 @@ luatos-cli doctor --help
 
 | 模组 | 芯片 | 刷机 | 脚本区 | 文件系统 | FSKV | FOTA | 日志 | 任意地址<br>`flash raw` | 闭环测试 | trun |
 |------|------|:----:|:------:|:--------:|:----:|:----:|:----:|:------:|:--------:|:--------:|
-| Air8101 | BK7258 (bk72xx) | ✅ | ✅ | ✅ | ✅ | ✅（新格式全量/脚本） | 文本 | ✅（真校验 + 可读回） | ✅ | ✅ |
+| Air8101 | BK7258 (bk72xx) | ✅ | ✅ | ✅ | ✅ | ✅（新格式全量/脚本） | 文本/A5 + IP 抓包 | ✅（真校验 + 可读回） | ✅ | ✅ |
 | Air6208 | XT804 (air6208) | ✅ | ✅ | ✅ | ✅ | ✅（全量） | 二进制 | ✅（仅写，无擦除/校验/读回） | ✅ | ✅ |
 | Air101/103 | XT804 | ✅ | ✅ | — | — | ✅（全量） | 二进制 | ✅（仅写，无擦除/校验/读回） | ✅ | ✅ |
-| Air1601 / Air1602 / Air1603 / Air1604 | CCM4211 | ✅ | ✅ | ✅ | ✅ | ✅（全量/脚本） | 二进制 (`--probe`) | ✅（MD5 真校验，无读回） | ✅ | ✅ |
+| Air1601 / Air1602 / Air1603 / Air1604 | CCM4211 | ✅ | ✅ | ✅ | ✅ | ✅（全量/脚本） | 二进制 (`--probe`) + IP 抓包 | ✅（MD5 真校验，无读回） | ✅ | ✅ |
 | Air8000 / Air8000W / Air780EPM / Air780EHx | EC718 (ec7xx) | ✅（烧录前校验容量） | ✅ | — | — | ✅（差分/脚本） | 二进制 (`--probe`) | — | ✅ | ✅ |
 | EC618 / Air780E / Air780EG | EC618 | ✅ | ✅ | — | — | ✅（差分/脚本） | 二进制 (`--probe`) | — | ✅ | ✅ |
 | Air724UG | UIS8910DM (rda8910) | ✅ | ✅ | — | — | ✅（差分/脚本） | 二进制 (`--probe`) | — | — | — |

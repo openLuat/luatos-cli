@@ -7,6 +7,9 @@
 // Design: LogParser trait allows adding new chip-specific parsers without
 // modifying existing code.
 
+pub mod ip_capture;
+pub mod mixed;
+pub mod pcapng;
 mod printf;
 pub mod smart;
 
@@ -391,17 +394,25 @@ impl SocLogDecoder {
 
     /// Feed raw bytes from serial port and extract any complete log entries.
     pub fn feed(&mut self, data: &[u8]) -> Vec<LogEntry> {
-        let mut entries = Vec::new();
+        self.feed_frames(data)
+            .into_iter()
+            .filter_map(|frame| match frame {
+                SocFrame::Log(entry, _) => Some(entry),
+                SocFrame::Cmd(_) => None,
+            })
+            .collect()
+    }
+
+    pub fn feed_frames(&mut self, data: &[u8]) -> Vec<SocFrame> {
+        let mut frames = Vec::new();
 
         for &byte in data {
             if byte == 0xA5 {
                 if self.in_frame && self.frame_buf.len() >= 26 {
-                    // End of frame — try to decode
-                    if let Some(entry) = self.decode_frame(&self.frame_buf.clone()) {
-                        entries.push(entry);
+                    if let Some(frame) = Self::decode_unescaped_frame(&self.frame_buf) {
+                        frames.push(frame);
                     }
                 }
-                // Start new frame
                 self.frame_buf.clear();
                 self.in_frame = true;
                 self.escape_next = false;
@@ -418,11 +429,10 @@ impl SocLogDecoder {
             }
 
             if self.escape_next {
-                // De-stuff: 0xA6 0x01 → 0xA5, 0xA6 0x02 → 0xA6
                 let actual = match byte {
                     0x01 => 0xA5,
                     0x02 => 0xA6,
-                    other => other & 0x03, // mask per protocol
+                    other => other & 0x03,
                 };
                 self.frame_buf.push(actual);
                 self.escape_next = false;
@@ -431,19 +441,13 @@ impl SocLogDecoder {
 
             self.frame_buf.push(byte);
 
-            // Safety limit: frames shouldn't be huge
             if self.frame_buf.len() > 8192 {
                 self.frame_buf.clear();
                 self.in_frame = false;
             }
         }
 
-        entries
-    }
-
-    /// Decode a complete frame (between 0xA5 markers) into a LogEntry.
-    fn decode_frame(&self, data: &[u8]) -> Option<LogEntry> {
-        self.decode_frame_with_header(data).map(|(e, _)| e)
+        frames
     }
 
     /// Decode a complete frame and also return the parsed 24-byte header.
@@ -585,38 +589,32 @@ impl SocLogDecoder {
             }
         }
 
-        // 3. 长度检查
-        if unescaped.len() > 8192 {
+        Self::decode_unescaped_frame(&unescaped)
+    }
+
+    fn decode_unescaped_frame(data: &[u8]) -> Option<SocFrame> {
+        if data.len() > 8192 || data.len() < 26 {
             return None;
         }
-        if unescaped.len() < 26 {
-            return None; // 24B header + 2B CRC
-        }
 
-        // 4. CRC 校验
-        let payload = &unescaped[..unescaped.len() - 2];
-        let crc_received = u16::from_le_bytes([unescaped[unescaped.len() - 2], unescaped[unescaped.len() - 1]]);
+        let payload = &data[..data.len() - 2];
+        let crc_received = u16::from_le_bytes([data[data.len() - 2], data[data.len() - 1]]);
         if crc16_soc_log(payload) != crc_received {
             return None;
         }
 
-        // 5. 按 cmd 分支
         let cmd = u32::from_le_bytes(payload[16..20].try_into().ok()?);
         if cmd == 0 {
-            // 日志帧: 复用现有 decode_frame_with_header (传入完整 unescaped, 含 CRC)
             let dummy = SocLogDecoder::new();
-            let (entry, header) = dummy.decode_frame_with_header(&unescaped)?;
+            let (entry, header) = dummy.decode_frame_with_header(data)?;
             Some(SocFrame::Log(entry, header))
         } else {
-            // 命令帧: ms(8) + address(4) + len(4) + cmd(4) + sn(2) + type(1) + cpu(1)
             let ms = u64::from_le_bytes(payload[0..8].try_into().ok()?);
             let address = u32::from_le_bytes(payload[8..12].try_into().ok()?);
             let len = u32::from_le_bytes(payload[12..16].try_into().ok()?);
             let sn = u16::from_le_bytes(payload[20..22].try_into().ok()?);
             let msg_type = payload[22];
             let cpu = payload[23];
-
-            // payload 截断到帧体内可用字节
             let available = payload.len().saturating_sub(24);
             let actual_len = (len as usize).min(available).min(64 * 1024);
             let payload_bytes = payload[24..24 + actual_len].to_vec();
@@ -2512,6 +2510,42 @@ mod tests {
         let mut decoder = SocLogDecoder::new();
         let entries = decoder.feed(&build_soc_frame(&payload));
         assert!(entries.is_empty(), "cmd!=0 frames must not become log lines");
+    }
+
+    #[test]
+    fn feed_frames_returns_commands_while_feed_still_filters_them() {
+        let mut payload = vec![0u8; 24];
+        payload[12..16].copy_from_slice(&4u32.to_le_bytes());
+        payload[16..20].copy_from_slice(&21u32.to_le_bytes());
+        payload.extend_from_slice(&[1, 2, 0, 0]);
+        let wire = build_soc_frame(&payload);
+
+        let mut events = SocLogDecoder::new();
+        let frames = events.feed_frames(&wire);
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(&frames[0], SocFrame::Cmd(c) if c.cmd == 21 && c.len == 4 && c.payload.len() == 4));
+
+        let mut split = SocLogDecoder::new();
+        let mut split_frames = Vec::new();
+        for byte in &wire {
+            split_frames.extend(split.feed_frames(&[*byte]));
+        }
+        assert_eq!(split_frames.len(), 1);
+        assert!(matches!(&split_frames[0], SocFrame::Cmd(c) if c.cmd == 21));
+
+        let mut compatibility = SocLogDecoder::new();
+        assert!(compatibility.feed(&wire).is_empty());
+    }
+
+    #[test]
+    fn feed_frames_keeps_log_events() {
+        let mut payload = vec![0u8; 24];
+        payload[8..16].copy_from_slice(&2u64.to_le_bytes());
+        payload.extend_from_slice(b"hello\0\0\0");
+        let mut decoder = SocLogDecoder::new();
+        let frames = decoder.feed_frames(&build_soc_frame(&payload));
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(&frames[0], SocFrame::Log(entry, _) if entry.message == "hello"));
     }
 
     #[test]

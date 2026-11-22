@@ -31,7 +31,7 @@ Linux 上 `serialport` 需要系统依赖：`libudev-dev` 与 `pkg-config`（CI 
 
 ## 项目结构
 
-Cargo workspace（`Cargo.toml`）包含 12 个 crate：
+Cargo workspace（`Cargo.toml`）包含 11 个 crate：
 
 - **crates/luatos-cli** — 二进制入口。`main.rs` 用 clap 派生宏定义子命令树（`serial` / `soc` / `flash` / `log` / `project` / `build` / `resource` / `device` / `doctor` / `fota` / `guide` / `trun` / `hzv` / `version`）。各 `cmd_*.rs` 模块实现业务逻辑，全局 `--format text|json|jsonl` 决定输出形式；关键模块：`keyword.rs`（`flash test` 与 `trun` 共用的关键字判定）、`cmd_trun.rs`（testcase 单点调试）、`cmd_doctor.rs`（环境诊断）、`cmd_guide.rs`（型号二级帮助）、`cmd_hzv.rs`（HZV 独立子命令入口）。
 - **crates/luatos-flash** — 刷机协议：BK7258（Air8101）、XT804（Air6208/Air101/Air103）、CCM4211（Air1601/Air1602/Air1603/Air1604）、EC718（Air8000/Air780）、D126（USB AIC 升级协议）、Air6201 外置 SPI。每个芯片一个模块，公共类型为 `FlashProgress` 与 `ProgressCallback = Box<dyn Fn(&FlashProgress) + Send>`。`script.rs` 是各芯片族脚本镜像的统一构建入口（`build_script_image` / `validate_script_image_for_family` / `script_write_alignment`）。`raw.rs` 的 `RawChip` 是任意地址读写协议的能力表；`RawChip::from_family` 是 `ChipFamily → raw 协议` 的唯一映射入口。SOC 包内资源（rom.bin、fdl、ramrun 等）一律经 `luatos_soc::SocArchive` 纯内存读取，不再解压到临时目录或调用外部刷机 exe；脚本编译/ctx 合入/XT804 文件系统合并同样全内存完成。
@@ -41,8 +41,7 @@ Cargo workspace（`Cargo.toml`）包含 12 个 crate：
 - **crates/luatos-serial** — 串口枚举、文本/二进制日志流。
 - **crates/luatos-project** — 项目脚手架、导入（LuaTools `.ini`/`.luatos`）、Lua 依赖分析（`lua_deps.rs`）、配置 `luatos-project.toml`、向导（`wizard.rs`）、分析（`analyze.rs`）、打包（`archive.rs`）、模板（`template.rs`）。
 - **crates/luatos-resource** — 从 LuatOS CDN 拉取固件清单、下载固件资源（带 SHA256 校验）。
-- **crates/luatos-log** — 日志解析框架。核心 trait 是 `LogParser`（`name()` + `parse_line()`），内置 `LuatosParser` / `BootLogParser` / `SocLogDecoder`，`LogDispatcher` 按注册顺序尝试解析。`smart.rs` 提供智能诊断。
-- **crates/luatos-log-ffi** — C ABI 动态库（cdylib），导出 `luatos_soclog_analyze()` 与 `pySoclogAnalyze()` 别名，供 Python/C/Go 等语言直接消费 SOC 日志解码。
+- **crates/luatos-log** — 日志解析框架。核心 trait 是 `LogParser`（`name()` + `parse_line()`），内置 `LuatosParser` / `BootLogParser` / `SocLogDecoder`，`LogDispatcher` 按注册顺序尝试解析。`smart.rs` 提供智能诊断；`mixed.rs` 分流文本/A5 混合日志，`ip_capture.rs` 解析 cmd=21，`pcapng.rs` 写入保留网卡与方向的 PCAPNG。
 - **crates/luatos-testcase** — testcase 解析与发现（metas / discovery / ctx.json 合并 / script.bin 构建），承载 `trun` 的独立可测逻辑（path crate, lib only）。
 - **crates/luatos-hzv** — HZV v1 音视频容器（MJPEG + MP3/PCM）的转换、封装与校验。作为**独立子命令 `hzv`** 保留，不并入 flash/project 链路。
 

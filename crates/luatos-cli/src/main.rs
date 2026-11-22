@@ -25,6 +25,7 @@ mod cmd_soc;
 mod cmd_trun;
 mod event;
 mod keyword;
+mod log_capture;
 mod reset_args;
 mod storage_args;
 
@@ -453,6 +454,16 @@ fn resolve_flash_test_keywords(keyword: Option<Vec<String>>) -> Vec<String> {
     keyword.unwrap_or_else(|| vec![DEFAULT_FLASH_TEST_KEYWORD.to_string()])
 }
 
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct PcapArgs {
+    /// Disable automatic PCAPNG capture from log-port IP records
+    #[arg(long)]
+    pub no_pcap: bool,
+    /// Directory for automatically generated PCAPNG files (default: ./pcap)
+    #[arg(long, conflicts_with = "no_pcap")]
+    pub pcap_dir: Option<String>,
+}
+
 #[derive(Subcommand)]
 enum LogCommands {
     /// View serial log in real-time (text mode)
@@ -469,6 +480,8 @@ enum LogCommands {
         /// RTS reset and boot-wait options
         #[command(flatten)]
         reset: reset_args::ResetArgs,
+        #[command(flatten)]
+        pcap: PcapArgs,
     },
     /// View serial log in binary SOC mode (Air1601/Air1602/Air1603/Air1604, Air8000/EC718, etc.)
     ViewBinary {
@@ -490,6 +503,8 @@ enum LogCommands {
         /// RTS reset and boot-wait options
         #[command(flatten)]
         reset: reset_args::ResetArgs,
+        #[command(flatten)]
+        pcap: PcapArgs,
     },
     /// Record serial log to file
     Record {
@@ -505,6 +520,8 @@ enum LogCommands {
         /// Also save JSON-parsed log (JSONL format)
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        pcap: PcapArgs,
     },
     /// Parse a saved log file into structured output
     Parse {
@@ -893,7 +910,7 @@ fn main() {
             }
         },
         Commands::Log { action } => match action {
-            LogCommands::View { port, baud, smart, reset } => cmd_log::cmd_log_view(&port, baud, smart, &reset, &cli.format),
+            LogCommands::View { port, baud, smart, reset, pcap } => cmd_log::cmd_log_view(&port, baud, smart, &reset, &pcap, &cli.format),
             LogCommands::ViewBinary {
                 port,
                 baud,
@@ -901,8 +918,20 @@ fn main() {
                 save,
                 smart,
                 reset,
-            } => cmd_log::cmd_log_view_binary(&port, baud, probe, save.as_deref(), smart, &reset, &cli.format),
-            LogCommands::Record { port, baud, output, json } => cmd_log::cmd_log_record(&port, baud, &output, json, &cli.format),
+                pcap,
+            } => cmd_log::cmd_log_view_binary(
+                &port,
+                baud,
+                probe,
+                smart,
+                &reset,
+                cmd_log::BinaryLogOptions {
+                    save_dir: save.as_deref(),
+                    pcap: &pcap,
+                },
+                &cli.format,
+            ),
+            LogCommands::Record { port, baud, output, json, pcap } => cmd_log::cmd_log_record(&port, baud, &output, json, &pcap, &cli.format),
             LogCommands::Parse { path } => cmd_log::cmd_log_parse(&path, &cli.format),
         },
         Commands::Project { action } => match action {
@@ -1266,6 +1295,19 @@ mod tests {
             argv.extend_from_slice(extra);
             let result = Cli::try_parse_from(argv);
             assert!(result.is_err(), "应拒绝已移除参数: {:?}", extra);
+        }
+    }
+
+    #[test]
+    fn log_commands_reject_conflicting_pcap_args() {
+        for argv in [
+            vec!["luatos-cli", "log", "view", "--port", "COM7"],
+            vec!["luatos-cli", "log", "view-binary", "--port", "COM7"],
+            vec!["luatos-cli", "log", "record", "--port", "COM7"],
+        ] {
+            let mut argv = argv;
+            argv.extend_from_slice(&["--no-pcap", "--pcap-dir", "captures"]);
+            assert!(Cli::try_parse_from(argv).is_err());
         }
     }
 

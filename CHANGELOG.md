@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### 新增
+
+#### 日志口 IP 抓包
+
+- Air1601/Air1602/Air1603/Air1604 与 Air8101 的 `cmd=21` IP 记录统一分流；BK 文本/A5 混流不会把二进制帧打印成乱码。
+- `log view`、`log view-binary`、`log record` 收到首条合法 IP 记录后自动生成 PCAPNG，按网卡保存接口、RX/TX、原长/截取长和设备时间映射，单文件 200 MiB 轮转。
+- 新增 `--no-pcap` 与 `--pcap-dir <目录>`；`trun` 和刷机后续接只分流，不自动建文件。详见 `docs/netdrv-ip-capture.md`。
+
+### 移除
+
+- 移除 `luatos-log-ffi` crate、C ABI 示例/文档及 Release 动态库产物；`luatos-log` 的 Rust 日志解析能力保持不变。
+
 ### 修复
 
 #### EC7xx：防止多板连接时烧错设备

@@ -1040,13 +1040,7 @@ dependencies = [
  "luatos-codec",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "luatos-log-ffi"
-version = "1.12.0"
-dependencies = [
- "luatos-log",
+ "tempfile",
 ]
 
 [[package]]

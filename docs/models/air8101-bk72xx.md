@@ -20,8 +20,8 @@ luatos-cli flash script --soc firmware.soc --port COM6 --script lua/ --script li
 # 刷资源分区 /res/（romfs，按 BK CRC 帧化）
 luatos-cli flash flash-res --soc firmware.soc --port COM6 --resource ./resources
 
-# 文本日志
-luatos-cli log view --port COM6 --baud 921600
+# 文本/A5 混合日志；固件开启 IP 抓包时首包自动生成 PCAPNG
+luatos-cli log view --port COM6 --baud 2000000 --pcap-dir captures
 
 # 新格式脚本 FOTA（仅脚本）
 luatos-cli fota build --new firmware.soc --script-only -o air8101_script_fota.bin
@@ -35,7 +35,7 @@ luatos-cli fota build --new firmware.soc -o air8101_full_fota.bin
 - 刷机走原生 ISP，不调用 `.soc` 内的 `air602_flash.exe`（那是 SDK 打包的 `bk_loader.exe`）
 - 写完后 RTS+DTR 拉高 500ms 再关口，避免停在 ROM 下载模式（黑屏）
 - `--script` 会递归收集子目录（跳过 `.git/.svn/.hg`），按文件名入 LuaDB
-- BK72xx SOC UART 默认二进制 0xA5 流程；验证启动请用 `--tail-log-secs` 或 `log view-binary`
+- BK72xx 普通文本与 A5 命令/抓包帧可混合输出；启动查看用 `--tail-log-secs` 或 `log view`，IP 抓包说明见 [日志口 IP 抓包](../netdrv-ip-capture.md)
 - `fota build` 已支持 BK72XX 新格式全量/脚本包
 - 当前仅支持 `rom.fs.script.bkcrc=true` 的新格式，旧 `LFTA` 不在 luatos-cli 支持范围内
 - 资源分区 `/res/` 为**帧化 romfs**：工具按 34/32 帧化（每 32 字节数据 + 2 字节大端
