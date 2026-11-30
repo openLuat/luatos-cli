@@ -11,6 +11,7 @@ LuatOS 命令行工具集（纯 Rust）——刷机、日志、项目管理、�
 - **多芯片刷机**：Air8101(BK7258)、Air6208(XT804)、Air1601/Air1602/Air1603/Air1604(CCM4211)、EC618/Air780E/Air780EG、Air8000/Air780EPM(EC718)、Air724UG(UIS8910DM/RDA8910)；EC618 优先使用 SOC 内的专用 AgentBoot，CP 写入独立 CP Flash；Air8101 走原生 ISP，写完 RTS+DTR 复位；`flash run --script` 支持 BK7258 / XT804 / CCM4211 / EC718 / RDA8910 脚本覆盖
 - **CCM4211 下载提速**：Air160x 系列固件分区按设备上报的块长（通常 256KB）做 LZMA 压缩后下发，与 LuaTools 行为一致；压缩无收益或失败自动回落明文，设备端 MD5 校验不通过则自动改明文重传一次（`LUATOS_CCM_LZMA=0` 可强制关闭压缩）；装载 ramrun 前会先关掉其他串口的时钟门控（IPSCGTCR），避免 PCBA_TYPE2 板子上多出的串口干扰下载口
 - **Air8609W（D126）`flash run/script`**：原生实现 ArtInChip AIC USB 升级协议（`33c3:6677`，CBW/CSW），自动完成 Boot ROM → U-Boot 阶段切换；支持全量镜像、脚本分区及 `--script` 合并（自动保留 corelib），`soc inject-scripts` 可生成带新脚本的 `.soc`，`fota build` 生成 LFTA 包；`.soc` 解析 A/B 脚本槽（`script_r`、`app1_addr`、`script1_addr`）和运行期 `data`/`fskv` 分区
+- **F101S3 刷机（101 分区固件包）**：USB 原生 FEL（`1F3A:EFE8`，帧格式与 SPI helper 对齐 xfel v1.4.0，MIT）**只**刷 Bootloader，其余分区全部走 115200 串口加载器（COBS + CRC32 帧，可切 1/2/6 Mbps、按设备能力用 deflate）；升级按能力位决策，只有握手失败或缺少必需能力才回退 FEL 修引导，不按 hash 猜版本。app 用 8/16 字节 `BEGIN`，其它分区用 20 字节分区形式；`res` 先申请维护写，kv/littlefs 可独立擦除。设备每成功 `COMMIT` 一个分区就进入 `COMMITTED`（除 `RESET` 外命令都 `BAD_SEQUENCE`，约 2 秒后自动启动），所以 `flash run` 每写一个分区都会重新打开串口、复位、重新握手并切速，`app → script → res` 顺序不变，最后在同一个会话上取 `F101_BOOT source=` + `F101_UART_READY` 启动证据（`RESET` 失败时继续等自动启动，来源记为 `automatic`）；Bootloader 镜像还要先过宿主端 eGON 校验（长度/对齐/magic/长度字段/`JAL` 目标/BROM 校验和）才会进 USB。`flash script`/`flash-fs`/`clear-fs`/`clear-kv`/`bootloader` 均已接入，无控制器（`--control-port`）时按提示人工复位/进入 FEL，人工窗口默认 120 秒。暂不支持 F101S4、`flash raw`/`dump`/`flash-res`/`test`、FOTA 与 `trun`
 - **任意地址刷机**：`flash raw` 绕过 `info.json` 分区定义，按 `--addr` 直接擦写 Flash（Air8101 / Air6208 / Air1601），适合单独补刷外置字库/TTS/fs 等分区表覆盖不到的资源。bootloader/core 默认受保护需 `--force`。校验能力因芯片而异：Air8101 读回逐字节比对、Air1601 用设备回读 MD5，Air6208(XT804) 无读回命令故不支持 `--verify`。擦除三颗都支持，粒度各异：Air8101 4K 精确、Air1601 256KB 向下对齐整块擦、Air6208(XT804) 走 ROM `QFlash 擦除 0x32` 的 Sector 模式，4KB 精确
 - **任意地址读回**：`flash dump` 把任意 Flash 区间导出到文件并打印 md5（仅 Air8101 支持）
 - **FOTA 打包**：支持 EC7xx 差分/脚本、CCM4211 全量/脚本、Air8101(BK72XX) 新格式全量/脚本、Air724UG(RDA8910) 差分/脚本；EC7xx 差分时若底层固件相同自动回落到脚本更新包（`--force-par` 可强制走差分）
@@ -149,6 +150,15 @@ luatos-cli flash script --soc firmware.soc --port auto --script lua/ --luac-debu
 luatos-cli flash run --soc air6208.soc --port COM7
 luatos-cli flash script --soc air6208.soc --port COM7 --script lua/ --luac-debug 0
 
+# F101S3（101 分区包）：有外接控制器时全自动，默认 CH3=EN / CH4=FEL
+luatos-cli flash run --soc LuatOS-SoC_V1001_F101S3_101.soc --port COM36 --control-port COM15
+
+# F101S3：没有控制器就省略 --control-port，按提示人工复位/进入 FEL
+luatos-cli flash run --soc LuatOS-SoC_V1001_F101S3_101.soc --port COM36 --script lua/
+
+# F101S3 只更新 Bootloader（单次 USB FEL，可省略 --port）
+luatos-cli flash bootloader --soc LuatOS-SoC_V1001_F101S3_101.soc --control-port COM15
+
 # 文本日志（EC718 可用 --port auto 自动识别 log 口）
 luatos-cli log view --port auto --baud 921600
 
@@ -195,6 +205,7 @@ luatos-cli fota build --new v2.soc --old v1.soc --force-par  # 强制走 FotaToo
 - [Air8101 / BK72xx](docs/models/air8101-bk72xx.md)
 - [Air6208 / XT804 / Air101/Air103](docs/models/air6208-xt804.md)
 - [Air724UG (UIS8910DM / RDA8910)](docs/models/air724ug.md)
+- [F101S3（101 分区固件包）](docs/models/f101s3.md)
 - [D126 (ArtInChip)](docs/models/d126.md)
 
 ## trun 单点调试
@@ -304,10 +315,15 @@ luatos-cli doctor --help
 | EC618 / Air780E / Air780EG | EC618 | ✅ | ✅ | — | — | ✅（差分/脚本） | 二进制 (`--probe`) | — | ✅ | ✅ |
 | Air724UG | UIS8910DM (rda8910) | ✅ | ✅ | — | — | ✅（差分/脚本） | 二进制 (`--probe`) | — | — | — |
 | Air8609W（D126） | D126 | ✅（USB） | ✅（`--script`/`--bin`/`.soc` 内置） | ✅ | ✅（清空） | ✅（LFTA） | 文本 | — | — | — |
+| F101S3 | F101 (f101s3) | ✅（USB FEL + 串口加载器） | ✅ | ✅ | ✅（清空） | — | 文本（115200） | — | — | — |
 
 > D126 已接入 USB 全量烧录、脚本合并、`soc inject-scripts`、文件系统/FSKV 和 LFTA FOTA；`flash raw`/`flash test` 尚未实现；
 > Air724UG 的 `trun` 脚本/全量路径已实现（含 RDA 运行口日志等待），本次未接入真机，矩阵暂保持 `—`；
 > XT804 的 `flash run/test --script` 已改为“固件 + 脚本分区”两阶段。
+> F101S3 已接入 USB FEL 刷 Bootloader 与串口加载器写 app/script/res/kv/littlefs，`flash-fs`/`clear-fs`/`clear-kv` 可用；
+> 每个分区 `COMMIT` 成功后设备进入 `COMMITTED`（只接受 `RESET`，约 2 秒后自动启动），所以 `flash run` 每写一个分区都会重新打开串口、复位、重新握手；
+> `flash raw`/`dump`/`flash-res`/`test`、FOTA 与 `trun` 尚未实现，不支持 F101S4。2026-11-30 人工真机已完成 FEL Bootloader 读回、2 Mbps UART 的 app/script/res 读回、软件复位启动与断电冷启动；
+> 全自动仍需外接控制器，当前控制器不在线，尚未做无人值守实机验收，矩阵不把仿真测试当作实机结果。
 
 ## 结构化输出
 

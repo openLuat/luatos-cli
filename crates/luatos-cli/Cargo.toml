@@ -35,3 +35,6 @@ walkdir.workspace = true
 dialoguer = { workspace = true }
 indicatif = { workspace = true }
 crc32fast.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true

@@ -20,6 +20,7 @@ walkdir.workspace = true
 md-5.workspace = true
 sha2.workspace = true
 crc32fast = "1"
+flate2.workspace = true
 sevenz-rust2.workspace = true
 
 [dev-dependencies]

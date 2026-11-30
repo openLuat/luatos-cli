@@ -4,6 +4,16 @@ use crate::{event, OutputFormat};
 
 pub fn cmd_soc_info(path: &str, format: &OutputFormat) -> anyhow::Result<()> {
     let info = luatos_soc::read_soc_info(path)?;
+    if let Some(f101) = info.f101_meta() {
+        return match format {
+            // F101 没有 legacy 的 ROM/地址字段，只展示分区化元数据；JSON 结构保持不变。
+            OutputFormat::Text => {
+                print_f101_info(path, f101);
+                Ok(())
+            }
+            OutputFormat::Json | OutputFormat::Jsonl => event::emit_result(format, "soc.info", "ok", &info),
+        };
+    }
     match format {
         OutputFormat::Text => {
             println!("SOC File: {path}");
@@ -54,6 +64,54 @@ pub fn cmd_soc_info(path: &str, format: &OutputFormat) -> anyhow::Result<()> {
         OutputFormat::Json | OutputFormat::Jsonl => event::emit_result(format, "soc.info", "ok", &info)?,
     }
     Ok(())
+}
+
+/// F101 分区化 SOC 的文本展示：format / 固件类型 / source_id / flash 容量与分区、镜像表。
+///
+/// F101 没有 legacy 的 `rom`/`script`/`download` 字段，因此不打印那些空地址。
+fn print_f101_info(path: &str, f101: &luatos_soc::F101Info) {
+    println!("SOC File: {path}");
+    println!("  Chip:        {}", f101.chip.chip_type);
+    println!("  Format:      {}", f101.format);
+    println!("  Firmware:    {}（F101S3 101 固件包）", f101.firmware_type);
+    match f101.source_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+        Some(source) => println!("  Source ID:   {source}"),
+        None => println!("  Source ID:   <缺失：无法核对 F101_BOOT source=>"),
+    }
+    println!(
+        "  Flash:       {} 字节（{} MiB），擦除块 {} 字节",
+        f101.flash_size,
+        f101.flash_size / (1024 * 1024),
+        f101.erase_size()
+    );
+    // 按偏移排序，和实际 flash 布局一致（info.json 里是对象，遍历顺序按名字）。
+    let mut partitions: Vec<(&String, &luatos_soc::F101PartitionSpec)> = f101.partitions.iter().collect();
+    partitions.sort_by_key(|(_, spec)| spec.offset);
+    println!("  Partitions ({}):", partitions.len());
+    for (name, partition) in partitions {
+        let image = f101.images.iter().find(|image| &image.partition == name);
+        match image {
+            Some(image) => println!(
+                "    {name:<12} 0x{:08X}  {:>9} 字节（{:>5} KiB）  {}（{} 字节）",
+                partition.offset,
+                partition.size,
+                partition.size / 1024,
+                image.file,
+                image.bytes
+            ),
+            None => println!(
+                "    {name:<12} 0x{:08X}  {:>9} 字节（{:>5} KiB）  <无镜像>",
+                partition.offset,
+                partition.size,
+                partition.size / 1024
+            ),
+        }
+    }
+    println!("  Images ({}):", f101.images.len());
+    for image in &f101.images {
+        println!("    {} 分区={} {} 字节", image.file, image.partition, image.bytes);
+        println!("      sha256={}", image.sha256);
+    }
 }
 
 pub fn cmd_soc_unpack(path: &str, output: Option<&str>, format: &OutputFormat) -> anyhow::Result<()> {

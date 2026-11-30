@@ -998,8 +998,8 @@ pub fn cmd_fota_build(
             print_result(format, chip, new_soc, None, &[(&out_path, size)])?;
         }
 
-        // 其余族（Air6201 / Unknown）不支持 FOTA
-        ChipFamily::Air6201 | ChipFamily::Unknown => bail!(
+        // 其余族（Air6201 / Unknown / F101）不支持 FOTA
+        ChipFamily::Air6201 | ChipFamily::Unknown | ChipFamily::F101 => bail!(
             "FOTA not supported for chip '{chip}'. \
              Supported: EC7xx/EC618/Air8000 (differential), Air1601/Air1602/CCM4211 (full or --script-only), Air8101/BK72XX (new-format full or --script-only), Air6208/XT804 (full), Air724UG/RDA8910 (full or --script-only), Air8609W/D126 (LFTA full or --script-only)."
         ),

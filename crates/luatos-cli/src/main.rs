@@ -222,10 +222,10 @@ enum FlashCommands {
         /// 固件路径：SOC 或 EC716S binpkg（也可使用 --binpkg）
         #[arg(long, visible_alias = "binpkg")]
         soc: String,
-        /// 串口（如 COM6）；Air8609W/D126 可填 USB 选择器 bus:port（如 1:2-4-2）或 auto，省略则自动选择
+        /// 串口（如 COM6）；F101 为目标烧录/日志口（115200 8N1，控制器端口用 --control-port）；Air8609W/D126 可填 USB 选择器 bus:port（如 1:2-4-2）或 auto，省略则自动选择
         #[arg(long)]
         port: Option<String>,
-        /// Override baud rate
+        /// Override baud rate（F101 支持 115200 / 1000000 / 2000000 / 6000000）
         #[arg(long)]
         baud: Option<u32>,
         /// Script folder (optional, can specify multiple)
@@ -248,7 +248,7 @@ enum FlashCommands {
         /// Path to .soc file
         #[arg(long)]
         soc: String,
-        /// 串口（如 COM6）；Air8609W/D126 可填 USB 选择器 bus:port（如 1:2-4-2）或 auto，省略则自动选择
+        /// 串口（如 COM6）；F101 为目标烧录/日志口（115200 8N1，控制器端口用 --control-port）；Air8609W/D126 可填 USB 选择器 bus:port（如 1:2-4-2）或 auto，省略则自动选择
         #[arg(long)]
         port: Option<String>,
         /// Script folders containing .lua files (can specify multiple)
@@ -263,6 +263,19 @@ enum FlashCommands {
         #[command(flatten)]
         storage: storage_args::StorageArgs,
         /// RTS reset and boot-wait options
+        #[command(flatten)]
+        reset: reset_args::ResetArgs,
+    },
+    /// 只更新 Bootloader（F101：单次 USB FEL，不打开目标 UART）
+    ///
+    /// 例：luatos-cli flash bootloader --soc LuatOS-SoC_V1001_F101S3_101.soc --control-port COM15
+    Bootloader {
+        /// Path to .soc file
+        #[arg(long)]
+        soc: String,
+        /// 目标串口（F101 的 bootloader 只走 USB FEL，可省略；给出也不会被打开）
+        #[arg(long)]
+        port: Option<String>,
         #[command(flatten)]
         reset: reset_args::ResetArgs,
     },
@@ -829,12 +842,17 @@ fn main() {
                     cmd_flash::cmd_flash_storage(&soc, port, script_opt, bin.as_deref(), false, luac_debug, progress_step, &cli.format, &storage)
                 } else if let Some(bin_path) = bin {
                     let on_progress = cmd_flash::make_progress_callback(&cli.format, "flash.script".to_string(), progress_step);
-                    cmd_flash::cmd_flash_script_bin(&soc, port, &bin_path, &on_progress).and_then(|_| cmd_flash::print_script_result(&cli.format))
+                    match cmd_flash::cmd_flash_script_bin(&soc, port, &bin_path, &on_progress, &reset, &cli.format) {
+                        Ok(Some(report)) => cmd_flash::f101_emit_report(&cli.format, "flash.script", "ok", &report),
+                        Ok(None) => cmd_flash::print_script_result(&cli.format),
+                        Err(error) => Err(error),
+                    }
                 } else {
                     let script_opt: Option<&[String]> = if script.is_empty() { None } else { Some(script.as_slice()) };
                     cmd_flash::cmd_flash_partition("script", &soc, port, script_opt, luac_debug, progress_step, &cli.format, &reset)
                 }
             }
+            FlashCommands::Bootloader { soc, port, reset } => cmd_flash::cmd_flash_bootloader(&soc, port.as_deref(), progress_step, &cli.format, &reset),
             FlashCommands::ClearFs { soc, port, reset } => {
                 cmd_flash::cmd_flash_partition("clear-fs", &soc, &port, None, luatos_luadb::LUAC_DEBUG_ALL, progress_step, &cli.format, &reset)
             }
@@ -1124,6 +1142,94 @@ mod tests {
             }
         }
     }
+    fn parse_flash(args: &[&str]) -> FlashCommands {
+        let mut cli_args = vec!["luatos-cli", "flash"];
+        cli_args.extend_from_slice(args);
+        let cli = Cli::try_parse_from(cli_args).expect("flash 参数解析失败");
+        let Commands::Flash { action, .. } = cli.command else {
+            panic!("未解析到 flash 子命令");
+        };
+        action
+    }
+
+    /// `flash bootloader` 必须允许省略 `--port`（F101 只走 USB FEL），默认通道 3/4、选择器 auto。
+    #[test]
+    fn flash_bootloader_allows_omitting_target_port() {
+        let action = parse_flash(&["bootloader", "--soc", "f101.soc"]);
+        let FlashCommands::Bootloader { soc, port, reset } = action else {
+            panic!("未解析到 flash bootloader");
+        };
+        assert_eq!(soc, "f101.soc");
+        assert!(port.is_none(), "bootloader 允许省略目标串口");
+        assert_eq!(reset.en_channel, 3);
+        assert_eq!(reset.fel_channel, 4);
+        assert_eq!(reset.fel_device, "auto");
+        assert!(reset.control_port.is_none());
+        assert!(!reset.rts_reset);
+
+        // 显式给出 --port 也能解析，但不会被打开。
+        let action = parse_flash(&["bootloader", "--soc", "f101.soc", "--port", "COM36", "--control-port", "COM15"]);
+        let FlashCommands::Bootloader { port, reset, .. } = action else {
+            panic!("未解析到 flash bootloader");
+        };
+        assert_eq!(port.as_deref(), Some("COM36"));
+        assert_eq!(reset.control_port.as_deref(), Some("COM15"));
+    }
+
+    /// F101 专用扁平参数进入 run/script/flash-fs/clear-* 等命令，缺省通道为 3/4。
+    #[test]
+    fn flash_f101_args_parse_on_partition_commands() {
+        for command in [
+            &["run", "--soc", "f101.soc", "--port", "COM36"][..],
+            &["script", "--soc", "f101.soc", "--port", "COM36"][..],
+            &["flash-fs", "--soc", "f101.soc", "--port", "COM36", "--script", "fs"][..],
+            &["clear-fs", "--soc", "f101.soc", "--port", "COM36"][..],
+            &["clear-kv", "--soc", "f101.soc", "--port", "COM36"][..],
+        ] {
+            let action = parse_flash(command);
+            let reset = match &action {
+                FlashCommands::Run { reset, .. } | FlashCommands::Script { reset, .. } => reset,
+                FlashCommands::FlashFs { reset, .. } | FlashCommands::ClearFs { reset, .. } | FlashCommands::ClearKv { reset, .. } => reset,
+                _ => panic!("未解析到目标命令: {command:?}"),
+            };
+            assert_eq!(reset.en_channel, 3, "{command:?}");
+            assert_eq!(reset.fel_channel, 4, "{command:?}");
+            assert_eq!(reset.fel_device, "auto", "{command:?}");
+        }
+
+        let action = parse_flash(&[
+            "run",
+            "--soc",
+            "f101.soc",
+            "--port",
+            "COM36",
+            "--control-port",
+            "COM15",
+            "--en-channel",
+            "1",
+            "--fel-channel",
+            "2",
+            "--fel-device",
+            "1:2-4-2",
+        ]);
+        let FlashCommands::Run { reset, .. } = action else {
+            panic!("未解析到 flash run");
+        };
+        assert_eq!(reset.control_port.as_deref(), Some("COM15"));
+        assert_eq!(reset.en_channel, 1);
+        assert_eq!(reset.fel_channel, 2);
+        assert_eq!(reset.fel_device, "1:2-4-2");
+    }
+
+    /// 通道越界/非数字由 clap 直接拒绝，不可能落到硬件层。
+    #[test]
+    fn flash_f101_channel_args_reject_invalid_values() {
+        for (flag, value) in [("--en-channel", "256"), ("--en-channel", "-1"), ("--fel-channel", "abc"), ("--fel-channel", "256")] {
+            let result = Cli::try_parse_from(["luatos-cli", "flash", "run", "--soc", "f101.soc", "--port", "COM36", flag, value]);
+            assert!(result.is_err(), "{flag} {value} 应被拒绝");
+        }
+    }
+
     fn parse_flash_test(args: &[&str]) -> FlashCommands {
         let mut cli_args = vec!["luatos-cli", "flash", "test"];
         cli_args.extend_from_slice(args);
