@@ -237,7 +237,7 @@ impl SocInfo {
     /// Get the flash baud rate from download.force_br.
     /// Air6208 uses "2M" shorthand; Air8101 uses "2000000".
     pub fn flash_baud_rate(&self) -> u32 {
-        let default = if self.family() == ChipFamily::Esp32c3 { 460_800 } else { 2_000_000 };
+        let default = if self.family().is_esp32() { 460_800 } else { 2_000_000 };
         self.download.force_br.as_deref().and_then(parse_baud_rate).unwrap_or(default)
     }
 
@@ -253,7 +253,7 @@ impl SocInfo {
 
     /// Get the script partition size in bytes, or zero if it requires the ESP-IDF partition table.
     pub fn script_size(&self) -> usize {
-        if self.family() == ChipFamily::Esp32c3 {
+        if self.family().is_esp32() {
             return 0;
         }
         self.rom.fs.as_ref().and_then(|fs| fs.script.as_ref()).and_then(|s| s.size).unwrap_or(512) as usize * 1024
@@ -264,7 +264,7 @@ impl SocInfo {
         let fs = self.rom.fs.as_ref()?.filesystem.as_ref()?;
         let offset = parse_addr(fs.offset.as_deref()?)? as u32;
         let size = usize::try_from(fs.size?).ok()?;
-        let size = if self.family() == ChipFamily::Esp32c3 { size } else { size.checked_mul(1024)? };
+        let size = if self.family().is_esp32() { size } else { size.checked_mul(1024)? };
         Some((offset, size))
     }
 

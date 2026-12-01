@@ -11,6 +11,7 @@ pub enum ChipFamily {
     Air6201, // 外置 SPI Flash
     D126,    // Air8609W / ArtInChip
     Esp32c3, // Espressif ESP32-C3
+    Esp32s3, // Espressif ESP32-S3
     F101,    // F101S3（分区化 SOC，T-Head FEL 烧录）
     Unknown, // 未识别
 }
@@ -28,6 +29,7 @@ impl ChipFamily {
             "air6201" => ChipFamily::Air6201,
             "d126" | "d126fcr" | "artinchip" => ChipFamily::D126,
             "esp32c3" | "esp32-c3" => ChipFamily::Esp32c3,
+            "esp32s3" | "esp32-s3" => ChipFamily::Esp32s3,
             "f101" | "f101s3" => ChipFamily::F101,
             _ => ChipFamily::Unknown,
         }
@@ -36,6 +38,11 @@ impl ChipFamily {
     /// 是否为 EC718 家族（Air8000 / Air780E* / EC7xx / EC618）。
     pub fn is_ec718(self) -> bool {
         matches!(self, ChipFamily::Ec718)
+    }
+
+    /// 使用本项目 ESP32 ROM 烧录协议的芯片族。
+    pub fn is_esp32(self) -> bool {
+        matches!(self, ChipFamily::Esp32c3 | ChipFamily::Esp32s3)
     }
 
     /// 是否使用二进制日志（CCM4211 与 EC718 家族）。
@@ -54,6 +61,7 @@ impl ChipFamily {
             ChipFamily::Air6201 => "air6201",
             ChipFamily::D126 => "d126",
             ChipFamily::Esp32c3 => "esp32c3",
+            ChipFamily::Esp32s3 => "esp32s3",
             ChipFamily::F101 => "f101s3",
             ChipFamily::Unknown => "unknown",
         }
@@ -108,6 +116,9 @@ mod tests {
         assert_eq!(ChipFamily::from_chip_type("artinchip"), ChipFamily::D126);
         assert_eq!(ChipFamily::from_chip_type("esp32c3"), ChipFamily::Esp32c3);
         assert_eq!(ChipFamily::from_chip_type("ESP32-C3"), ChipFamily::Esp32c3);
+        assert_eq!(ChipFamily::from_chip_type("esp32s3"), ChipFamily::Esp32s3);
+        assert_eq!(ChipFamily::from_chip_type("ESP32-S3"), ChipFamily::Esp32s3);
+        assert!(ChipFamily::Esp32s3.is_esp32());
         assert_eq!(ChipFamily::from_chip_type("esp32"), ChipFamily::Unknown);
         assert_eq!(ChipFamily::from_chip_type("f101"), ChipFamily::F101);
         assert_eq!(ChipFamily::from_chip_type("f101s3"), ChipFamily::F101);

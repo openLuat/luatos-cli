@@ -12,14 +12,14 @@ LuatOS 命令行工具集（纯 Rust）——刷机、日志、项目管理、�
 - **CCM4211 下载提速**：Air160x 系列固件分区按设备上报的块长（通常 256KB）做 LZMA 压缩后下发，与 LuaTools 行为一致；压缩无收益或失败自动回落明文，设备端 MD5 校验不通过则自动改明文重传一次（`LUATOS_CCM_LZMA=0` 可强制关闭压缩）；装载 ramrun 前会先关掉其他串口的时钟门控（IPSCGTCR），避免 PCBA_TYPE2 板子上多出的串口干扰下载口
 - **Air8609W（D126）`flash run/script`**：原生实现 ArtInChip AIC USB 升级协议（`33c3:6677`，CBW/CSW），自动完成 Boot ROM → U-Boot 阶段切换；支持全量镜像、脚本分区及 `--script` 合并（自动保留 corelib），`soc inject-scripts` 可生成带新脚本的 `.soc`，`fota build` 生成 LFTA 包；`.soc` 解析 A/B 脚本槽（`script_r`、`app1_addr`、`script1_addr`）和运行期 `data`/`fskv` 分区
 - **F101S3 刷机（101 分区固件包）**：USB 原生 FEL（`1F3A:EFE8`，帧格式与 SPI helper 对齐 xfel v1.4.0，MIT）**只**刷 Bootloader，其余分区全部走 115200 串口加载器（COBS + CRC32 帧，可切 1/2/6 Mbps、按设备能力用 deflate）；升级按能力位决策，只有握手失败或缺少必需能力才回退 FEL 修引导，不按 hash 猜版本。app 用 8/16 字节 `BEGIN`，其它分区用 20 字节分区形式；`res` 先申请维护写，kv/littlefs 可独立擦除。设备每成功 `COMMIT` 一个分区就进入 `COMMITTED`（除 `RESET` 外命令都 `BAD_SEQUENCE`，约 2 秒后自动启动），所以 `flash run` 每写一个分区都会重新打开串口、复位、重新握手并切速，`app → script → res` 顺序不变，最后在同一个会话上取 `F101_BOOT source=` + `F101_UART_READY` 启动证据（`RESET` 失败时继续等自动启动，来源记为 `automatic`）；Bootloader 镜像还要先过宿主端 eGON 校验（长度/对齐/magic/长度字段/`JAL` 目标/BROM 校验和）才会进 USB。`flash script`/`flash-fs`/`clear-fs`/`clear-kv`/`bootloader` 均已接入，无控制器（`--control-port`）时按提示人工复位/进入 FEL，人工窗口默认 120 秒。暂不支持 F101S4、`flash raw`/`dump`/`flash-res`/`test`、FOTA 与 `trun`
-- **ESP32-C3 烧录**支持 `luatos-soc-esp32` 生成的 `.soc`，提供整包烧录、脚本覆盖和单独更新脚本分区。通过串口直接与芯片 ROM 通信，无需安装 ESP-IDF 或 esptool。
+- **ESP32-C3 / ESP32-S3 烧录**支持 `luatos-soc-esp32` 生成的 `.soc`，提供整包烧录、脚本覆盖和单独更新脚本分区。通过串口直接与芯片 ROM 通信，无需安装 ESP-IDF 或 esptool。
 - **任意地址刷机**：`flash raw` 绕过 `info.json` 分区定义，按 `--addr` 直接擦写 Flash（Air8101 / Air6208 / Air1601），适合单独补刷外置字库/TTS/fs 等分区表覆盖不到的资源。bootloader/core 默认受保护需 `--force`。校验能力因芯片而异：Air8101 读回逐字节比对、Air1601 用设备回读 MD5，Air6208(XT804) 无读回命令故不支持 `--verify`。擦除三颗都支持，粒度各异：Air8101 4K 精确、Air1601 256KB 向下对齐整块擦、Air6208(XT804) 走 ROM `QFlash 擦除 0x32` 的 Sector 模式，4KB 精确
 - **任意地址读回**：`flash dump` 把任意 Flash 区间导出到文件并打印 md5（仅 Air8101 支持）
 - **FOTA 打包**：支持 EC7xx 差分/脚本、CCM4211 全量/脚本、Air8101(BK72XX) 新格式全量/脚本、Air724UG(RDA8910) 差分/脚本；EC7xx 差分时若底层固件相同自动回落到脚本更新包（`--force-par` 可强制走差分）
 - **二级帮助入口**：`--help` 提示型号入口，`guide models` / `guide model --model <型号>` 直接给推荐命令
 - **刷机后继续监听**：`flash run --tail-log-secs <N>` 刷机后自动按型号波特率续接日志，减少开机日志丢失；EC718 / RDA8910 会等待运行模式 log 口重新枚举
-- **脚本调试信息可控**：用 `--script <dir>` 打包脚本时支持 `--luac-debug 0|1|2|99`（默认 `99`=全部调试信息，非法值直接报错），覆盖 BK7258 / XT804 / CCM4211 / EC718 / RDA8910 / ESP32-C3 的脚本编译路径。接近分区容量上限时可用 `0` 或 `1` 缩小镜像。
-- **脚本下载容量检查**：脚本下载前检查目录编译、`flash script --bin` 和整包刷机中的独立脚本镜像。ESP32-C3 从包内 ESP-IDF 分区表读取容量，传统 SOC 从 `rom.fs.script.size` 读取（KB，按 1024 字节换算）。BK7258 / XT804 同时检查对齐后的写入长度。镜像超限或缺少容量信息时停止烧录。
+- **脚本调试信息可控**：用 `--script <dir>` 打包脚本时支持 `--luac-debug 0|1|2|99`（默认 `99`=全部调试信息，非法值直接报错），覆盖 BK7258 / XT804 / CCM4211 / EC718 / RDA8910 / ESP32-C3 / ESP32-S3 的脚本编译路径。接近分区容量上限时可用 `0` 或 `1` 缩小镜像。
+- **脚本下载容量检查**：脚本下载前检查目录编译、`flash script --bin` 和整包刷机中的独立脚本镜像。ESP32-C3 / ESP32-S3 从包内 ESP-IDF 分区表读取容量，传统 SOC 从 `rom.fs.script.size` 读取（KB，按 1024 字节换算）。BK7258 / XT804 同时检查对齐后的写入长度。镜像超限或缺少容量信息时停止烧录。
 - **trun 单点调试**：`trun <name> --soc base.soc --port COM6` 一站式完成 testcase 合成 → 刷机 → 抓日志 → 关键字校验，取代 luatos-autotest-v2 在开发期的临时合成
 - **刷机链路零临时文件**：脚本编译、ctx.json 合入、XT804 文件系统合并全部在内存完成；`flash run/script/test`、`flash flash-fs` 与 `trun` 默认不再创建每次运行的临时目录/文件；luac 与 mklfs 均为进程内静态链接，不释放 helper 或启动子进程，详见 [刷机链路零临时文件设计](docs/in-memory-flash-pipeline.md)
 - **日志系统**：文本 / 二进制日志查看、录制、解析，支持智能诊断；`--port auto` 按 USB 接口号自动识别 EC718 / RDA8910 的 log 口；`log view-binary` 按实际打开的口选 0x7E（EC718 USB CDC）或 0xA5（CH340 / SOC UART），不因同机插着 4G USB 而误切协议；Air160x / Air8101 日志口的 cmd=21 IP 包首包自动生成 PCAPNG，保留网卡与 RX/TX，支持 `--no-pcap` / `--pcap-dir`，详见 [日志口 IP 抓包](docs/netdrv-ip-capture.md)
@@ -134,6 +134,10 @@ luatos-cli flash run --soc LuatOS-SoC_V2054_Air780EPM_1.soc --port COM12
 luatos-cli flash run --soc LuatOS-SoC_V1001_ESP32C3.soc --port COM6
 luatos-cli flash script --soc LuatOS-SoC_V1001_ESP32C3.soc --port COM6 --script ./lua
 
+# ESP32-S3：使用与开发板 Flash 和 PSRAM 配置对应的固件
+luatos-cli flash run --soc LuatOS-SoC_V1001_ESP32S3.soc --port COM6
+luatos-cli flash script --soc LuatOS-SoC_V1001_ESP32S3.soc --port COM6 --script ./lua
+
 # EC618 / Air780E / Air780EG：免 BOOT 失败时先按住 BOOT 复位，再运行
 luatos-cli flash run --soc helloworld_1.0.0_LuatOS-SoC_V1124_EC618_FULL.soc --port auto
 
@@ -212,7 +216,7 @@ luatos-cli fota build --new v2.soc --old v1.soc --force-par  # 强制走 FotaToo
 - [Air724UG (UIS8910DM / RDA8910)](docs/models/air724ug.md)
 - [F101S3（101 分区固件包）](docs/models/f101s3.md)
 - [D126 (ArtInChip)](docs/models/d126.md)
-- [ESP32-C3](docs/esp32c3-flash-protocol.md)
+- [ESP32-C3 / ESP32-S3](docs/esp32-flash-protocol.md)
 
 ## trun 单点调试
 
@@ -323,6 +327,7 @@ luatos-cli doctor --help
 | Air8609W（D126） | D126 | ✅（USB） | ✅（`--script`/`--bin`/`.soc` 内置） | ✅ | ✅（清空） | ✅（LFTA） | 文本 | — | — | — |
 | F101S3 | F101 (f101s3) | ✅（USB FEL + 串口加载器） | ✅ | ✅ | ✅（清空） | — | 文本（115200） | — | — | — |
 | ESP32-C3 | ESP32-C3 | ✅（UART / USB Serial/JTAG） | ✅（`--script`/`--bin`/`.soc` 内置） | — | — | — | 文本 | — | ✅ | — |
+| ESP32-S3 | ESP32-S3 | ✅（UART / USB Serial/JTAG） | ✅（`--script`/`--bin`/`.soc` 内置） | — | — | — | 文本 | — | ✅ | — |
 
 > D126 已接入 USB 全量烧录、脚本合并、`soc inject-scripts`、文件系统/FSKV 和 LFTA FOTA；`flash raw`/`flash test` 尚未实现；
 > Air724UG 的 `trun` 脚本/全量路径已实现（含 RDA 运行口日志等待），本次未接入真机，矩阵暂保持 `—`；

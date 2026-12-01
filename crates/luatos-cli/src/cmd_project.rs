@@ -389,9 +389,9 @@ pub fn cmd_project_analyze(dir: &str, soc_override: Option<&str>, format: &Outpu
     };
 
     let partition_size = match soc_info.as_ref() {
-        Some(info) if info.family() == luatos_soc::ChipFamily::Esp32c3 => {
-            let path = soc_path_resolved.as_deref().context("缺少 ESP32-C3 SOC 路径")?;
-            Some(luatos_flash::esp32c3::script_partition(&path.to_string_lossy())?.1)
+        Some(info) if info.family().is_esp32() => {
+            let path = soc_path_resolved.as_deref().context("缺少 ESP32 SOC 路径")?;
+            Some(luatos_flash::esp32::script_partition(&path.to_string_lossy())?.1)
         }
         Some(info) => Some(info.script_size()),
         None => None,

@@ -219,7 +219,7 @@ enum SocCommands {
 enum FlashCommands {
     /// Full firmware flash (ROM + optional script)
     Run {
-        /// 固件路径：SOC（包括 ESP32-C3）或 EC716S binpkg（也可使用 --binpkg）
+        /// 固件路径：SOC（包括 ESP32-C3 / ESP32-S3）或 EC716S binpkg（也可使用 --binpkg）
         #[arg(long, visible_alias = "binpkg")]
         soc: String,
         /// 串口（如 COM6）；F101 为目标烧录/日志口（115200 8N1，控制器端口用 --control-port）；Air8609W/D126 可填 USB 选择器 bus:port（如 1:2-4-2）或 auto，省略则自动选择
@@ -243,7 +243,7 @@ enum FlashCommands {
         #[arg(long, default_value = "0")]
         tail_log_secs: u64,
     },
-    /// Flash script partition only (most common during development; ESP32-C3 can use the bundled LuaDB)
+    /// Flash script partition only (most common during development; ESP32-C3 / ESP32-S3 can use the bundled LuaDB)
     Script {
         /// Path to .soc file
         #[arg(long)]

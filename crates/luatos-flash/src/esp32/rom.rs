@@ -5,6 +5,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
+use luatos_soc::ChipFamily;
 use serialport::{ClearBuffer, SerialPort, SerialPortType};
 
 use super::{check_cancel, SECTOR_SIZE, WRITE_BLOCK_SIZE};
@@ -29,17 +30,11 @@ const MAX_RESPONSE: usize = 256;
 const SLIP_END: u8 = 0xc0;
 const SLIP_ESCAPE: u8 = 0xdb;
 
-const ROM_CONSOLE: u32 = 0x3fcd_f07c;
-const EFUSE_BLOCK1_WORD3: u32 = 0x6000_8850;
-const EFUSE_BLOCK1_WORD5: u32 = 0x6000_8858;
-const USB_SERIAL_JTAG: u32 = 3;
-const RTC_WDT_CONFIG0: u32 = 0x6000_8090;
-const RTC_WDT_CONFIG1: u32 = 0x6000_8094;
-const RTC_WDT_PROTECT: u32 = 0x6000_80a8;
 const RTC_WDT_KEY: u32 = 0x50d8_3aa1;
-const SWD_CONFIG: u32 = 0x6000_80ac;
-const SWD_PROTECT: u32 = 0x6000_80b0;
 const SWD_KEY: u32 = 0x8f1d_312a;
+const S3_RTC_OPTION1: u32 = 0x6000_812c;
+const S3_FORCE_DOWNLOAD_BOOT: u32 = 1;
+// C3 和 S3 共用 SPI1 的寄存器地址与 JEDEC 读指令。
 const SPI1_BASE: u32 = 0x6000_2000;
 const SPI1_COMMAND: u32 = SPI1_BASE;
 const SPI1_USER: u32 = SPI1_BASE + 0x18;
@@ -48,43 +43,111 @@ const SPI1_MISO_BITS: u32 = SPI1_BASE + 0x28;
 const SPI1_DATA: u32 = SPI1_BASE + 0x58;
 const SPI1_EXECUTE_USER: u32 = 1 << 18;
 
+#[derive(Clone, Copy)]
+struct WatchdogRegisters {
+    rtc_config0: u32,
+    rtc_config1: u32,
+    rtc_protect: u32,
+    swd_config: u32,
+    swd_protect: u32,
+}
+
+#[derive(Clone, Copy)]
+struct RomTarget {
+    name: &'static str,
+    chip_id: u32,
+    console: u32,
+    usb_serial_jtag: u32,
+    usb_otg: Option<u32>,
+    efuse_block1: u32,
+    efuse_block_version: Option<u32>,
+    watchdog: WatchdogRegisters,
+}
+
+impl RomTarget {
+    const C3: Self = Self {
+        name: "ESP32-C3",
+        chip_id: 5,
+        console: 0x3fcd_f07c,
+        usb_serial_jtag: 3,
+        usb_otg: None,
+        efuse_block1: 0x6000_8844,
+        efuse_block_version: None,
+        watchdog: WatchdogRegisters {
+            rtc_config0: 0x6000_8090,
+            rtc_config1: 0x6000_8094,
+            rtc_protect: 0x6000_80a8,
+            swd_config: 0x6000_80ac,
+            swd_protect: 0x6000_80b0,
+        },
+    };
+
+    const S3: Self = Self {
+        name: "ESP32-S3",
+        chip_id: 9,
+        console: 0x3fce_f14c,
+        usb_serial_jtag: 4,
+        usb_otg: Some(3),
+        efuse_block1: 0x6000_7044,
+        efuse_block_version: Some(0x6000_706c),
+        watchdog: WatchdogRegisters {
+            rtc_config0: 0x6000_8098,
+            rtc_config1: 0x6000_809c,
+            rtc_protect: 0x6000_80b0,
+            swd_config: 0x6000_80b4,
+            swd_protect: 0x6000_80b8,
+        },
+    };
+
+    fn for_family(family: ChipFamily) -> Result<Self> {
+        match family {
+            ChipFamily::Esp32c3 => Ok(Self::C3),
+            ChipFamily::Esp32s3 => Ok(Self::S3),
+            _ => bail!("芯片 {family} 不支持 Espressif ROM 烧录"),
+        }
+    }
+}
+
 pub(super) struct Rom<'a, T> {
     io: BufReader<T>,
     cancel: &'a AtomicBool,
+    target: RomTarget,
     usb: bool,
 }
 
 impl<'a, T: Read + Write> Rom<'a, T> {
-    fn new(io: T, cancel: &'a AtomicBool) -> Self {
+    fn new(io: T, cancel: &'a AtomicBool, target: RomTarget) -> Self {
         Self {
             io: BufReader::new(io),
             cancel,
+            target,
             usb: false,
         }
     }
 
     fn command(&mut self, op: u8, data: &[u8], checksum: u32, timeout: Duration) -> Result<(u32, Vec<u8>)> {
         check_cancel(self.cancel)?;
+        let name = self.target.name;
         let request = command_frame(op, data, checksum);
-        self.io.get_mut().write_all(&request).with_context(|| format!("发送 ESP32-C3 ROM 命令 0x{op:02x} 失败"))?;
+        self.io.get_mut().write_all(&request).with_context(|| format!("发送 {name} ROM 命令 0x{op:02x} 失败"))?;
 
         let deadline = Instant::now() + timeout;
         let mut slip = SlipReader::default();
         loop {
             check_cancel(self.cancel)?;
-            ensure!(Instant::now() < deadline, "等待 ESP32-C3 ROM 命令 0x{op:02x} 应答超时");
+            ensure!(Instant::now() < deadline, "等待 {name} ROM 命令 0x{op:02x} 应答超时");
             let received = match self.io.fill_buf() {
-                Ok([]) => bail!("ESP32-C3 串口已关闭"),
+                Ok([]) => bail!("{name} 串口已关闭"),
                 Ok(data) => data,
                 Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => continue,
-                Err(e) => return Err(e).context("读取 ESP32-C3 串口失败"),
+                Err(e) => return Err(e).with_context(|| format!("读取 {name} 串口失败")),
             };
             let mut bytes_read = 0;
             let mut reply = None;
             for &byte in received {
                 bytes_read += 1;
                 if let Some(frame) = slip.push(byte) {
-                    if let Some(parsed) = response(op, &frame) {
+                    if let Some(parsed) = response(op, &frame, name) {
                         reply = Some(parsed);
                         break;
                     }
@@ -111,10 +174,11 @@ impl<'a, T: Read + Write> Rom<'a, T> {
     }
 
     fn chip_check(&mut self) -> Result<()> {
-        let (_, security) = self.words(GET_SECURITY_INFO, &[]).context("读取 ESP32-C3 芯片 ID 失败")?;
-        ensure!(security.len() >= 16, "设备 ROM 应答缺少 ESP32-C3 芯片 ID");
+        let RomTarget { name, chip_id, .. } = self.target;
+        let (_, security) = self.words(GET_SECURITY_INFO, &[]).with_context(|| format!("读取 {name} 芯片 ID 失败"))?;
+        ensure!(security.len() >= 16, "设备 ROM 应答缺少 {name} 芯片 ID");
         let chip = word(&security[12..16]);
-        ensure!(chip == 5, "设备 ROM 芯片 ID 为 {chip}，ESP32-C3 应为 5");
+        ensure!(chip == chip_id, "设备 ROM 芯片 ID 为 {chip}，{name} 应为 {chip_id}");
         let flags = word(&security[..4]);
         ensure!(
             flags & 0x05 == 0 && security[4].count_ones().is_multiple_of(2),
@@ -124,23 +188,30 @@ impl<'a, T: Read + Write> Rom<'a, T> {
     }
 
     pub(super) fn chip_revision(&mut self) -> Result<(u32, u32)> {
-        let (word3, _) = self.words(READ_REG, &[EFUSE_BLOCK1_WORD3])?;
-        let (word5, _) = self.words(READ_REG, &[EFUSE_BLOCK1_WORD5])?;
+        let word3 = self.read_reg(self.target.efuse_block1 + 3 * 4)?;
+        let word5 = self.read_reg(self.target.efuse_block1 + 5 * 4)?;
         let major = (word5 >> 24) & 3;
         let minor = ((word5 >> 23) & 1) << 3 | ((word3 >> 18) & 7);
+        // S3 ECO0 的 eFuse 块版本为 1.1，当时芯片版本高位另有用途。
+        if let Some(block_version) = self.target.efuse_block_version {
+            if minor & 7 == 0 && (word3 >> 24) & 7 == 1 && self.read_reg(block_version)? & 3 == 1 {
+                return Ok((0, 0));
+            }
+        }
         Ok((major, minor))
     }
 
     pub(super) fn setup_flash(&mut self, flash_size: u32) -> Result<()> {
-        self.words(SPI_ATTACH, &[0, 0]).context("ESP32-C3 初始化 SPI Flash 失败")?;
-        let flash_id = self.read_flash_id().context("读取 ESP32-C3 SPI Flash JEDEC ID 失败")?;
+        let name = self.target.name;
+        self.words(SPI_ATTACH, &[0, 0]).with_context(|| format!("{name} 初始化 SPI Flash 失败"))?;
+        let flash_id = self.read_flash_id().with_context(|| format!("读取 {name} SPI Flash JEDEC ID 失败"))?;
         if let Some(actual_size) = jedec_capacity(flash_id) {
             ensure!(actual_size >= flash_size, "设备 Flash 容量 {} 字节，小于固件需要的 {} 字节", actual_size, flash_size);
         } else {
-            log::warn!("无法通过 JEDEC ID 0x{flash_id:06x} 识别 ESP32-C3 Flash 容量，使用 bootloader 声明的容量");
+            log::warn!("无法通过 JEDEC ID 0x{flash_id:06x} 识别 {name} Flash 容量，使用 bootloader 声明的容量");
         }
         self.words(SPI_SET_PARAMS, &[0, flash_size, 65536, SECTOR_SIZE, 256, 0xffff])
-            .context("ESP32-C3 设置 SPI Flash 参数失败")?;
+            .with_context(|| format!("{name} 设置 SPI Flash 参数失败"))?;
         Ok(())
     }
 
@@ -164,7 +235,7 @@ impl<'a, T: Read + Write> Rom<'a, T> {
                 return Ok(id);
             }
         }
-        bail!("ESP32-C3 SPI Flash JEDEC 读取超时")
+        bail!("{} SPI Flash JEDEC 读取超时", self.target.name)
     }
 
     pub(super) fn write_flash(&mut self, offset: u32, data: &[u8], mut written: impl FnMut(usize)) -> Result<()> {
@@ -202,37 +273,54 @@ impl<'a, T: Read + Write> Rom<'a, T> {
         let (_, digest) = self.command(SPI_FLASH_MD5, &pack_words(&[offset, len, 0, 0]), 0, size_timeout(len, 8))?;
         ensure!(
             digest.eq_ignore_ascii_case(crate::md5_hex(&data).as_bytes()),
-            "ESP32-C3 Flash MD5 校验失败，偏移 0x{offset:x}，长度 {len} 字节"
+            "{} Flash MD5 校验失败，偏移 0x{offset:x}，长度 {len} 字节",
+            self.target.name
         );
         Ok(())
     }
 
     fn disable_usb_watchdogs(&mut self) -> Result<()> {
-        self.write_reg(RTC_WDT_PROTECT, RTC_WDT_KEY, u32::MAX)?;
-        self.write_reg(RTC_WDT_CONFIG0, 0, u32::MAX)?;
-        self.write_reg(RTC_WDT_PROTECT, 0, u32::MAX)?;
-        self.write_reg(SWD_PROTECT, SWD_KEY, u32::MAX)?;
-        self.write_reg(SWD_CONFIG, 1 << 31, 1 << 31)?;
-        self.write_reg(SWD_PROTECT, 0, u32::MAX)
+        let registers = self.target.watchdog;
+        self.write_reg(registers.rtc_protect, RTC_WDT_KEY, u32::MAX)?;
+        self.write_reg(registers.rtc_config0, 0, u32::MAX)?;
+        self.write_reg(registers.rtc_protect, 0, u32::MAX)?;
+        self.write_reg(registers.swd_protect, SWD_KEY, u32::MAX)?;
+        self.write_reg(registers.swd_config, 1 << 31, 1 << 31)?;
+        self.write_reg(registers.swd_protect, 0, u32::MAX)
+    }
+
+    fn reset_usb(&mut self) -> Result<()> {
+        // USB Serial/JTAG 的 RTS 复位不会重新采样 BOOT，USB-OTG 没有这些控制线。
+        // S3 的 USB 下载可能设置了强制进入下载模式，退出前先清除。
+        if self.target.usb_otg.is_some() {
+            self.write_reg(S3_RTC_OPTION1, 0, S3_FORCE_DOWNLOAD_BOOT)?;
+        }
+        let registers = self.target.watchdog;
+        self.write_reg(registers.rtc_protect, RTC_WDT_KEY, u32::MAX)?;
+        self.write_reg(registers.rtc_config1, 2000, u32::MAX)?;
+        self.write_reg(registers.rtc_config0, (1 << 31) | (5 << 28) | (1 << 8) | 2, u32::MAX)?;
+        self.write_reg(registers.rtc_protect, 0, u32::MAX)
     }
 }
 
 impl<'a> Rom<'a, Box<dyn SerialPort>> {
-    pub(super) fn connect(name: &str, baud: u32, cancel: &'a AtomicBool) -> Result<Self> {
+    pub(super) fn connect(name: &str, family: ChipFamily, baud: u32, cancel: &'a AtomicBool) -> Result<Self> {
         check_cancel(cancel)?;
-        ensure!(baud > 0, "ESP32-C3 下载波特率必须大于 0");
+        let target = RomTarget::for_family(family)?;
+        let chip = target.name;
+        ensure!(baud > 0, "{chip} 下载波特率必须大于 0");
         let port = serialport::new(name, SYNC_BAUD)
             .timeout(IO_TIMEOUT)
             .dtr_on_open(false)
             .open()
-            .with_context(|| format!("无法打开 ESP32-C3 串口 {name}"))?;
-        let mut rom = Self::new(port, cancel);
+            .with_context(|| format!("无法打开 {chip} 串口 {name}"))?;
+        let mut rom = Self::new(port, cancel, target);
         let usb_hint = is_usb_port(name);
         if let Err(error) = rom.sync() {
             check_cancel(cancel)?;
-            log::debug!("ESP32-C3 串口 {name} 首次同步：{error:#}");
+            log::debug!("{chip} 串口 {name} 首次同步：{error:#}");
             if let Err(error) = enter_bootloader(rom.io.get_mut().as_mut(), usb_hint) {
-                log::debug!("ESP32-C3 串口 {name} 自动进入下载模式：{error:#}");
+                log::debug!("{chip} 串口 {name} 自动进入下载模式：{error:#}");
             }
             let mut synchronized = Err(error);
             for _ in 0..5 {
@@ -242,14 +330,16 @@ impl<'a> Rom<'a, Box<dyn SerialPort>> {
                     break;
                 }
             }
-            synchronized.context("无法连接 ESP32-C3 ROM，请按住 BOOT 后按一下 EN，再松开 BOOT 并重试")?;
+            synchronized.with_context(|| format!("无法连接 {chip} ROM，请按住 BOOT 后按一下 EN，再松开 BOOT 并重试"))?;
         }
         rom.chip_check()?;
-        rom.usb = rom.read_reg(ROM_CONSOLE).context("读取 ESP32-C3 ROM 下载接口失败")? & 0xff == USB_SERIAL_JTAG;
-        if rom.usb {
-            rom.disable_usb_watchdogs().context("配置 ESP32-C3 USB 下载看门狗失败")?;
-        } else if baud != SYNC_BAUD {
-            rom.words(CHANGE_BAUDRATE, &[baud, 0]).with_context(|| format!("ESP32-C3 无法切换到 {baud} 波特率"))?;
+        let console = rom.read_reg(target.console).with_context(|| format!("读取 {chip} ROM 下载接口失败"))? & 0xff;
+        let serial_jtag = console == target.usb_serial_jtag;
+        rom.usb = serial_jtag || target.usb_otg == Some(console);
+        if serial_jtag {
+            rom.disable_usb_watchdogs().with_context(|| format!("配置 {chip} USB 下载看门狗失败"))?;
+        } else if !rom.usb && baud != SYNC_BAUD {
+            rom.words(CHANGE_BAUDRATE, &[baud, 0]).with_context(|| format!("{chip} 无法切换到 {baud} 波特率"))?;
             rom.io.get_mut().set_baud_rate(baud)?;
             sleep(Duration::from_millis(50));
             rom.clear_input()?;
@@ -260,7 +350,10 @@ impl<'a> Rom<'a, Box<dyn SerialPort>> {
     fn clear_input(&mut self) -> Result<()> {
         let buffered = self.io.buffer().len();
         self.io.consume(buffered);
-        self.io.get_mut().clear(ClearBuffer::Input).context("清理 ESP32-C3 串口接收缓冲区失败")
+        self.io
+            .get_mut()
+            .clear(ClearBuffer::Input)
+            .with_context(|| format!("清理 {} 串口接收缓冲区失败", self.target.name))
     }
 
     fn sync(&mut self) -> Result<()> {
@@ -273,11 +366,7 @@ impl<'a> Rom<'a, Box<dyn SerialPort>> {
 
     pub(super) fn reset(&mut self) -> Result<()> {
         if self.usb {
-            // USB 的 RTS 复位不会重新采样 BOOT。RTC 看门狗能进行完整系统复位。
-            self.write_reg(RTC_WDT_PROTECT, RTC_WDT_KEY, u32::MAX)?;
-            self.write_reg(RTC_WDT_CONFIG1, 2000, u32::MAX)?;
-            self.write_reg(RTC_WDT_CONFIG0, (1 << 31) | (5 << 28) | (1 << 8) | 2, u32::MAX)?;
-            self.write_reg(RTC_WDT_PROTECT, 0, u32::MAX)?;
+            self.reset_usb()?;
             sleep(Duration::from_millis(500));
         } else {
             let port = self.io.get_mut();
@@ -365,22 +454,18 @@ fn command_frame(op: u8, data: &[u8], checksum: u32) -> Vec<u8> {
     frame
 }
 
-fn response(op: u8, frame: &[u8]) -> Option<Result<(u32, Vec<u8>)>> {
+fn response(op: u8, frame: &[u8], chip: &str) -> Option<Result<(u32, Vec<u8>)>> {
     if frame.len() < 8 || frame[..2] != [1, op] {
         return None;
     }
     let payload = &frame[8..];
     let declared = u16::from_le_bytes([frame[2], frame[3]]) as usize;
     if declared != payload.len() || payload.len() < 4 {
-        return Some(Err(anyhow::anyhow!("ESP32-C3 ROM 命令 0x{op:02x} 应答长度无效")));
+        return Some(Err(anyhow::anyhow!("{chip} ROM 命令 0x{op:02x} 应答长度无效")));
     }
     let (body, status) = payload.split_at(payload.len() - 4);
     if status[0] != 0 {
-        return Some(Err(anyhow::anyhow!(
-            "ESP32-C3 ROM 命令 0x{op:02x} 失败，状态 0x{:02x}，错误 0x{:02x}",
-            status[0],
-            status[1]
-        )));
+        return Some(Err(anyhow::anyhow!("{chip} ROM 命令 0x{op:02x} 失败，状态 0x{:02x}，错误 0x{:02x}", status[0], status[1])));
     }
     Some(Ok((word(&frame[4..8]), body.to_vec())))
 }
@@ -454,9 +539,24 @@ mod tests {
     }
 
     fn rom_response(op: u8, data: &[u8], status: [u8; 4]) -> Vec<u8> {
-        let mut response = command_frame(op, &[data, &status].concat(), 0);
+        rom_response_with_value(op, data, status, 0)
+    }
+
+    fn rom_response_with_value(op: u8, data: &[u8], status: [u8; 4], value: u32) -> Vec<u8> {
+        let mut response = command_frame(op, &[data, &status].concat(), value);
         response[1] = 1;
         response
+    }
+
+    fn mock_rom(input: Vec<u8>, cancel: &AtomicBool, target: RomTarget) -> Rom<'_, Link> {
+        Rom::new(
+            Link {
+                receive: io::Cursor::new(input),
+                sent: Vec::new(),
+            },
+            cancel,
+            target,
+        )
     }
 
     fn frames(raw: &[u8]) -> Vec<Vec<u8>> {
@@ -493,13 +593,7 @@ mod tests {
         incoming.extend(rom_response(FLASH_DATA, &[], [0; 4]));
         incoming.extend(rom_response(SPI_FLASH_MD5, crate::md5_hex(&padded).as_bytes(), [0; 4]));
         let cancel = AtomicBool::new(false);
-        let mut rom = Rom::new(
-            Link {
-                receive: io::Cursor::new(incoming),
-                sent: Vec::new(),
-            },
-            &cancel,
-        );
+        let mut rom = mock_rom(incoming, &cancel, RomTarget::C3);
         let mut written = 0;
         rom.write_flash(0x200000, &data, |len| written += len).unwrap();
         rom.verify_flash(0x200000, &data).unwrap();
@@ -533,13 +627,7 @@ mod tests {
         for (chip, secure_flags, flash_crypt_count) in [(9, 0, 0), (5, 1, 0), (5, 4, 0), (5, 0, 1)] {
             let mut security = pack_words(&[secure_flags, flash_crypt_count, 0, chip, 0]);
             let input = rom_response(GET_SECURITY_INFO, &security, [0; 4]);
-            let mut rom = Rom::new(
-                Link {
-                    receive: io::Cursor::new(input),
-                    sent: Vec::new(),
-                },
-                &cancel,
-            );
+            let mut rom = mock_rom(input, &cancel, RomTarget::C3);
             assert!(rom.chip_check().is_err());
             assert_eq!(frames(&rom.io.get_ref().sent).len(), 1);
 
@@ -547,13 +635,7 @@ mod tests {
             security[4] = 0;
             security[12] = 5;
             let input = rom_response(GET_SECURITY_INFO, &security, [0; 4]);
-            let mut rom = Rom::new(
-                Link {
-                    receive: io::Cursor::new(input),
-                    sent: Vec::new(),
-                },
-                &cancel,
-            );
+            let mut rom = mock_rom(input, &cancel, RomTarget::C3);
             assert!(rom.chip_check().is_ok());
         }
     }
@@ -562,23 +644,87 @@ mod tests {
     fn rom_error_and_wrong_digest_are_rejected() {
         let cancel = AtomicBool::new(false);
         let input = rom_response(SPI_FLASH_MD5, &[], [1, 9, 0, 0]);
-        let mut rom = Rom::new(
-            Link {
-                receive: io::Cursor::new(input),
-                sent: Vec::new(),
-            },
-            &cancel,
-        );
+        let mut rom = mock_rom(input, &cancel, RomTarget::C3);
         assert!(rom.verify_flash(0x8000, b"test").unwrap_err().to_string().contains("0x09"));
 
         let input = rom_response(SPI_FLASH_MD5, b"ffffffffffffffffffffffffffffffff", [0; 4]);
-        let mut rom = Rom::new(
-            Link {
-                receive: io::Cursor::new(input),
-                sent: Vec::new(),
-            },
-            &cancel,
-        );
+        let mut rom = mock_rom(input, &cancel, RomTarget::C3);
         assert!(rom.verify_flash(0x8000, b"test").unwrap_err().to_string().contains("MD5"));
+    }
+
+    #[test]
+    fn s3_chip_id_and_eco0_efuse_registers() {
+        let cancel = AtomicBool::new(false);
+        let mut incoming = rom_response(GET_SECURITY_INFO, &pack_words(&[0, 0, 0, 9, 0]), [0, 0, 0xaa, 0x55]);
+        for value in [1 << 24, (2 << 24) | (1 << 23), 1] {
+            incoming.extend(rom_response_with_value(READ_REG, &[], [0; 4], value));
+        }
+        let mut rom = mock_rom(incoming, &cancel, RomTarget::S3);
+        rom.chip_check().unwrap();
+        assert_eq!(rom.chip_revision().unwrap(), (0, 0));
+        let commands = frames(&rom.io.get_ref().sent);
+        let addresses: Vec<u32> = commands[1..].iter().map(|frame| word(&frame[8..12])).collect();
+        assert_eq!(addresses, [0x6000_7050, 0x6000_7058, 0x6000_706c]);
+
+        let wrong_chip = rom_response(GET_SECURITY_INFO, &pack_words(&[0, 0, 0, 5, 0]), [0; 4]);
+        let mut rom = mock_rom(wrong_chip, &cancel, RomTarget::S3);
+        assert!(rom.chip_check().unwrap_err().to_string().contains("ESP32-S3 应为 9"));
+
+        let incoming = [2 << 18, 1 << 24]
+            .into_iter()
+            .flat_map(|value| rom_response_with_value(READ_REG, &[], [0; 4], value))
+            .collect();
+        let mut rom = mock_rom(incoming, &cancel, RomTarget::S3);
+        assert_eq!(rom.chip_revision().unwrap(), (1, 2));
+    }
+
+    #[test]
+    fn s3_usb_watchdog_uses_s3_rtc_registers() {
+        let cancel = AtomicBool::new(false);
+        let incoming = rom_response(WRITE_REG, &[], [0; 4]).repeat(11);
+        let mut rom = mock_rom(incoming, &cancel, RomTarget::S3);
+        rom.disable_usb_watchdogs().unwrap();
+        rom.reset_usb().unwrap();
+
+        let commands = frames(&rom.io.get_ref().sent);
+        let addresses: Vec<u32> = commands.iter().map(|frame| word(&frame[8..12])).collect();
+        assert_eq!(
+            addresses,
+            [
+                0x6000_80b0,
+                0x6000_8098,
+                0x6000_80b0,
+                0x6000_80b8,
+                0x6000_80b4,
+                0x6000_80b8,
+                0x6000_812c,
+                0x6000_80b0,
+                0x6000_809c,
+                0x6000_8098,
+                0x6000_80b0,
+            ]
+        );
+        assert_eq!(&commands[6][8..], pack_words(&[0x6000_812c, 0, 1, 0]));
+        assert_eq!(&commands[8][8..], pack_words(&[0x6000_809c, 2000, u32::MAX, 0]));
+    }
+
+    #[test]
+    fn s3_accepts_detected_16_mib_flash() {
+        let cancel = AtomicBool::new(false);
+        let mut incoming = rom_response(SPI_ATTACH, &[], [0; 4]);
+        incoming.extend(rom_response(READ_REG, &[], [0; 4]).repeat(3));
+        incoming.extend(rom_response(WRITE_REG, &[], [0; 4]).repeat(5));
+        incoming.extend(rom_response(READ_REG, &[], [0; 4]));
+        incoming.extend(rom_response_with_value(READ_REG, &[], [0; 4], 0x18_40_ef));
+        incoming.extend(rom_response(WRITE_REG, &[], [0; 4]).repeat(3));
+        incoming.extend(rom_response(SPI_SET_PARAMS, &[], [0; 4]));
+        let mut rom = mock_rom(incoming, &cancel, RomTarget::S3);
+        rom.setup_flash(16 * 1024 * 1024).unwrap();
+
+        let commands = frames(&rom.io.get_ref().sent);
+        assert_eq!(&commands[0][8..], pack_words(&[0, 0]));
+        assert_eq!(&commands[6][8..], pack_words(&[0x6000_2020, 0x7000_009f, u32::MAX, 0]));
+        assert_eq!(&commands[10][8..], pack_words(&[0x6000_2058]));
+        assert_eq!(&commands[14][8..], pack_words(&[0, 16 * 1024 * 1024, 65536, 4096, 256, 0xffff]));
     }
 }

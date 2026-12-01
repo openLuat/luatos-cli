@@ -396,8 +396,8 @@ pub fn cmd_trun_run(args: &TrunRunArgs, format: &OutputFormat) -> Result<Verdict
     let start = Instant::now();
     let script_bin = build_testcase_script_image(args, &resolved, &soc_info, &extra_entries)?;
     let family = soc_info.family();
-    if family == ChipFamily::Esp32c3 {
-        let (_, capacity) = luatos_flash::esp32c3::script_partition(&args.soc)?;
+    if family.is_esp32() {
+        let (_, capacity) = luatos_flash::esp32::script_partition(&args.soc)?;
         luatos_flash::ensure_image_fits(script_bin.len(), capacity as u64, luatos_flash::script::script_write_alignment(family))?;
     } else {
         luatos_flash::script::validate_script_image_for_family(family, &soc_info, script_bin.len()).context("script.bin 超过脚本分区容量")?;

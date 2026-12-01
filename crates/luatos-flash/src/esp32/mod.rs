@@ -1,4 +1,4 @@
-//! ESP32-C3 的原生 ROM 下载，支持 UART 与 USB Serial/JTAG 串口。
+//! ESP32-C3 和 ESP32-S3 的原生 ROM 下载，支持 UART 与 USB Serial/JTAG 串口。
 
 mod layout;
 mod rom;
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
-use luatos_soc::SocArchive;
+use luatos_soc::{ChipFamily, SocArchive};
 
 use crate::{FlashProgress, ProgressCallback};
 use layout::{Layout, Region};
@@ -23,12 +23,24 @@ pub fn script_partition(soc: &str) -> Result<(u32, usize)> {
 }
 
 /// 烧录 SOC 内的所有固件镜像，按需以项目脚本镜像替换包内脚本。
+pub fn flash_soc_with_overlay(soc: &str, overlay: Option<&[u8]>, port: &str, baud: u32, cancel: Arc<AtomicBool>, progress: &ProgressCallback) -> Result<()> {
+    check_cancel(&cancel)?;
+    flash_archive(SocArchive::open(soc)?, overlay, port, baud, &cancel, progress)
+}
+
+/// 保留 ESP32-C3 专用入口的芯片限制。
 pub fn flash_esp32c3_with_overlay(soc: &str, overlay: Option<&[u8]>, port: &str, baud: u32, cancel: Arc<AtomicBool>, progress: &ProgressCallback) -> Result<()> {
     check_cancel(&cancel)?;
-    let mut archive = SocArchive::open(soc)?;
+    let archive = SocArchive::open(soc)?;
+    ensure!(archive.info().family() == ChipFamily::Esp32c3, "SOC 不是 ESP32-C3 固件");
+    flash_archive(archive, overlay, port, baud, &cancel, progress)
+}
+
+fn flash_archive(mut archive: SocArchive, overlay: Option<&[u8]>, port: &str, baud: u32, cancel: &AtomicBool, progress: &ProgressCallback) -> Result<()> {
     let layout = Layout::read(&mut archive)?;
+    let family = layout.family;
     let (flash_size, regions) = layout.full_regions(&mut archive, overlay)?;
-    flash_regions(port, baud, flash_size, &regions, None, &cancel, progress)
+    flash_regions(port, baud, family, flash_size, &regions, None, cancel, progress)
 }
 
 /// 校验设备分区表与 SOC 匹配后，只写入脚本分区。
@@ -38,16 +50,26 @@ pub fn flash_script_data(soc: &str, script: &[u8], port: &str, baud: u32, cancel
     let layout = Layout::read(&mut archive)?;
     let script = layout.script_region(script)?;
     let flash_size = layout.flash_size(&mut archive)?;
-    flash_regions(port, baud, flash_size, &[script], Some(layout.table()), &cancel, progress)
+    flash_regions(port, baud, layout.family, flash_size, &[script], Some(layout.table()), &cancel, progress)
 }
 
-fn flash_regions(port: &str, baud: u32, flash_size: u32, regions: &[Region], verify_layout: Option<&Region>, cancel: &AtomicBool, progress: &ProgressCallback) -> Result<()> {
-    let port = crate::device::normalize_serial_port(Some(port)).context("ESP32-C3 下载需要指定串口")?;
-    progress(&FlashProgress::info("Connect", 0.0, "连接 ESP32-C3 ROM 下载器"));
-    let mut rom = Rom::connect(port, baud, cancel)?;
+#[allow(clippy::too_many_arguments)]
+fn flash_regions(
+    port: &str,
+    baud: u32,
+    family: ChipFamily,
+    flash_size: u32,
+    regions: &[Region],
+    verify_layout: Option<&Region>,
+    cancel: &AtomicBool,
+    progress: &ProgressCallback,
+) -> Result<()> {
+    let port = crate::device::normalize_serial_port(Some(port)).context("ESP32 下载需要指定串口")?;
+    progress(&FlashProgress::info("Connect", 0.0, "连接 ESP32 ROM 下载器"));
+    let mut rom = Rom::connect(port, family, baud, cancel)?;
     if verify_layout.is_none() {
-        let (major, minor) = rom.chip_revision().context("读取 ESP32-C3 芯片修订版失败")?;
-        layout::verify_chip_revision(regions, major, minor)?;
+        let (major, minor) = rom.chip_revision().context("读取 ESP32 芯片修订版失败")?;
+        layout::verify_chip_revision(family, regions, major, minor)?;
     }
     rom.setup_flash(flash_size)?;
     if let Some(table) = verify_layout {
@@ -70,12 +92,12 @@ fn flash_regions(port: &str, baud: u32, flash_size: u32, regions: &[Region], ver
         rom.verify_flash(region.offset, &region.data)?;
     }
     check_cancel(cancel)?;
-    rom.reset().context("数据已写入并校验，ESP32-C3 自动复位失败，请按 EN 键重启")?;
-    progress(&FlashProgress::done_ok("ESP32-C3 下载完成"));
+    rom.reset().context("数据已写入并校验，ESP32 自动复位失败，请按 EN 键重启")?;
+    progress(&FlashProgress::done_ok("ESP32 下载完成"));
     Ok(())
 }
 
 fn check_cancel(cancel: &AtomicBool) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Relaxed), "ESP32-C3 下载已取消");
+    ensure!(!cancel.load(Ordering::Relaxed), "ESP32 下载已取消");
     Ok(())
 }
