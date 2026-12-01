@@ -3,8 +3,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     event::{self, MessageLevel},
+    log_capture::LogCapture,
     reset_args::ResetArgs,
-    OutputFormat,
+    OutputFormat, PcapArgs,
 };
 use anyhow::Context;
 use luatos_soc::ChipFamily;
@@ -26,7 +27,77 @@ pub fn resolve_ec718_usb_log(actual_port: &str, requested_baud: u32, ec718_log_p
     (baud, use_ec718_usb)
 }
 
-pub fn cmd_log_view(port: &str, baud: u32, smart: bool, reset: &ResetArgs, format: &OutputFormat) -> anyhow::Result<()> {
+pub(crate) fn stream_mixed_logs(
+    port: &str,
+    baud: u32,
+    stop: Arc<AtomicBool>,
+    capture: Option<Arc<Mutex<LogCapture>>>,
+    on_entry: impl Fn(luatos_log::LogEntry) + Send + Sync + 'static,
+) -> anyhow::Result<()> {
+    let mixed = Arc::new(Mutex::new(luatos_log::mixed::MixedLogDecoder::new()));
+    let on_entry = Arc::new(on_entry);
+    let process = {
+        let state = Arc::new(Mutex::new((Vec::new(), false)));
+        let dispatcher = luatos_log::LogDispatcher::default_parsers();
+        let on_entry = on_entry.clone();
+        let capture = capture.clone();
+        Arc::new(move |events: Vec<luatos_log::mixed::MixedLogEvent>, finish: bool| {
+            let Ok(mut state) = state.lock() else { return };
+            let (line_buf, overflow_warned) = &mut *state;
+            for event in events {
+                match event {
+                    luatos_log::mixed::MixedLogEvent::Text(data) => {
+                        luatos_serial::feed_log_bytes(&data, line_buf, overflow_warned, |line| on_entry(dispatcher.parse(line)));
+                    }
+                    luatos_log::mixed::MixedLogEvent::Soc(frame) => {
+                        let entry = if let Some(session) = capture.as_ref().and_then(|session| session.lock().ok()) {
+                            let mut session = session;
+                            session.handle_frame(frame)
+                        } else if let luatos_log::SocFrame::Log(entry, _) = frame {
+                            Some(entry)
+                        } else {
+                            None
+                        };
+                        if let Some(entry) = entry {
+                            on_entry(entry);
+                        }
+                    }
+                }
+            }
+            if finish && !line_buf.is_empty() {
+                let text = String::from_utf8_lossy(line_buf).trim_end_matches('\r').to_string();
+                line_buf.clear();
+                if !text.is_empty() {
+                    on_entry(dispatcher.parse(&text));
+                }
+            }
+        })
+    };
+
+    let process_in_stream = process.clone();
+    let mixed_in_stream = mixed.clone();
+    let capture_in_stream = capture.clone();
+    luatos_serial::stream_binary(
+        port,
+        baud,
+        stop,
+        Box::new(move |data| {
+            let events = mixed_in_stream.lock().map(|mut decoder| decoder.feed(data)).unwrap_or_default();
+            process_in_stream(events, false);
+            if let Some(session) = capture_in_stream.as_ref().and_then(|session| session.lock().ok()) {
+                let mut session = session;
+                session.flush();
+            }
+        }),
+        None,
+        false,
+    )?;
+    let events = mixed.lock().map(|mut decoder| decoder.finish()).unwrap_or_default();
+    process(events, true);
+    Ok(())
+}
+
+pub fn cmd_log_view(port: &str, baud: u32, smart: bool, reset: &ResetArgs, pcap: &PcapArgs, format: &OutputFormat) -> anyhow::Result<()> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_clone = stop.clone();
     let _ = ctrlc::set_handler(move || {
@@ -65,6 +136,13 @@ pub fn cmd_log_view(port: &str, baud: u32, smart: bool, reset: &ResetArgs, forma
     }
 
     let format_clone = *format;
+    let capture = Arc::new(Mutex::new(LogCapture::new(
+        pcap.no_pcap,
+        pcap.pcap_dir.as_deref().map(std::path::Path::new),
+        &actual_port,
+        *format,
+        "log.view",
+    )?));
 
     if luatos_flash::rda8910::is_running_port_name(&actual_port) {
         // RDA8910：x.6 soc_log 口为二进制 host trace，需 DTR/RTS 拉高才有数据流 + 行提取
@@ -87,47 +165,23 @@ pub fn cmd_log_view(port: &str, baud: u32, smart: bool, reset: &ResetArgs, forma
             true, // RDA8910 log 口需要 DTR/RTS 拉高
         )?;
     } else {
-        let dispatcher = luatos_log::LogDispatcher::default_parsers();
         let analyzer = if smart {
-            Some(std::sync::Mutex::new(luatos_log::smart::SmartAnalyzer::new()))
+            Some(Arc::new(Mutex::new(luatos_log::smart::SmartAnalyzer::new())))
         } else {
             None
         };
-        luatos_serial::stream_log_lines(
-            &actual_port,
-            baud,
-            stop,
-            Box::new(move |line| {
-                let entry = dispatcher.parse(line);
-                if let Err(e) = event::emit_log_entry(&format_clone, "log.view", &entry) {
-                    log::warn!("输出日志事件失败: {e}");
-                }
-                if let Some(ref analyzer) = analyzer {
-                    if let Ok(mut a) = analyzer.lock() {
-                        let diags = a.analyze(&entry);
-                        for diag in &diags {
-                            match format_clone {
-                                OutputFormat::Text => {
-                                    eprintln!("\n{}\n", luatos_log::smart::format_diagnostic(diag));
-                                }
-                                OutputFormat::Json | OutputFormat::Jsonl => {
-                                    let _ = event::emit_jsonl_event(
-                                        &format_clone,
-                                        serde_json::json!({
-                                            "type": "diagnostic",
-                                            "command": "log.view",
-                                            "diagnostic": diag,
-                                        }),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }),
-        )?;
+        let analyzer_for_entry = analyzer.clone();
+        stream_mixed_logs(&actual_port, baud, stop, Some(capture.clone()), move |entry| {
+            if let Err(e) = event::emit_log_entry(&format_clone, "log.view", &entry) {
+                log::warn!("输出日志事件失败: {e}");
+            }
+            emit_smart_diagnostics(&analyzer_for_entry, &entry, &format_clone);
+        })?;
     }
 
+    if let Ok(mut capture) = capture.lock() {
+        capture.finish();
+    }
     event::emit_message(format, "log.view", MessageLevel::Info, "Log viewing stopped.")?;
     Ok(())
 }
@@ -229,7 +283,14 @@ fn open_new_file(dir: &std::path::Path, port_safe: &str) -> anyhow::Result<(std:
 
 // ─── cmd_log_view_binary ──────────────────────────────────────────────────────
 
-pub fn cmd_log_view_binary(port: &str, baud: u32, probe: bool, save_dir: Option<&str>, smart: bool, reset: &ResetArgs, format: &OutputFormat) -> anyhow::Result<()> {
+pub struct BinaryLogOptions<'a> {
+    pub save_dir: Option<&'a str>,
+    pub pcap: &'a PcapArgs,
+}
+
+pub fn cmd_log_view_binary(port: &str, baud: u32, probe: bool, smart: bool, reset: &ResetArgs, options: BinaryLogOptions<'_>, format: &OutputFormat) -> anyhow::Result<()> {
+    let save_dir = options.save_dir;
+    let pcap = options.pcap;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_clone = stop.clone();
     let _ = ctrlc::set_handler(move || {
@@ -304,6 +365,13 @@ pub fn cmd_log_view_binary(port: &str, baud: u32, probe: bool, save_dir: Option<
         .map(|d| RollingBinWriter::new(std::path::Path::new(d), &actual_port, *format, "log.view_binary").map(|w| std::sync::Arc::new(std::sync::Mutex::new(w))))
         .transpose()?;
 
+    let capture = Arc::new(Mutex::new(LogCapture::new(
+        pcap.no_pcap,
+        pcap.pcap_dir.as_deref().map(std::path::Path::new),
+        &actual_port,
+        *format,
+        "log.view_binary",
+    )?));
     let format_clone = *format;
     let smart_analyzer: Option<std::sync::Arc<std::sync::Mutex<luatos_log::smart::SmartAnalyzer>>> = if smart {
         Some(std::sync::Arc::new(std::sync::Mutex::new(luatos_log::smart::SmartAnalyzer::new())))
@@ -344,6 +412,7 @@ pub fn cmd_log_view_binary(port: &str, baud: u32, probe: bool, save_dir: Option<
         let decoder = std::sync::Mutex::new(luatos_log::SocLogDecoder::new());
         let bin_writer_clone = bin_writer.clone();
         let analyzer_clone = smart_analyzer.clone();
+        let capture_clone = capture.clone();
         luatos_serial::stream_binary(
             &actual_port,
             baud,
@@ -355,18 +424,27 @@ pub fn cmd_log_view_binary(port: &str, baud: u32, probe: bool, save_dir: Option<
                     }
                 }
                 if let Ok(mut dec) = decoder.lock() {
-                    let entries = dec.feed(data);
-                    for entry in &entries {
-                        if let Err(e) = event::emit_log_entry(&format_clone, "log.view_binary", entry) {
-                            log::warn!("输出日志事件失败: {e}");
+                    for frame in dec.feed_frames(data) {
+                        let entry = capture_clone.lock().ok().and_then(|mut capture| capture.handle_frame(frame));
+                        if let Some(entry) = entry {
+                            if let Err(e) = event::emit_log_entry(&format_clone, "log.view_binary", &entry) {
+                                log::warn!("输出日志事件失败: {e}");
+                            }
+                            emit_smart_diagnostics(&analyzer_clone, &entry, &format_clone);
                         }
-                        emit_smart_diagnostics(&analyzer_clone, entry, &format_clone);
                     }
+                }
+                if let Ok(mut capture) = capture_clone.lock() {
+                    capture.flush();
                 }
             }),
             init_data.as_deref(),
             false,
         )?;
+    }
+
+    if let Ok(mut capture) = capture.lock() {
+        capture.finish();
     }
 
     // 输出智能分析汇总
@@ -415,7 +493,7 @@ pub fn cmd_log_view_binary(port: &str, baud: u32, probe: bool, save_dir: Option<
     Ok(())
 }
 
-pub fn cmd_log_record(port: &str, baud: u32, output_dir: &str, save_json: bool, format: &OutputFormat) -> anyhow::Result<()> {
+pub fn cmd_log_record(port: &str, baud: u32, output_dir: &str, save_json: bool, pcap: &PcapArgs, format: &OutputFormat) -> anyhow::Result<()> {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_clone = stop.clone();
     let _ = ctrlc::set_handler(move || {
@@ -442,32 +520,33 @@ pub fn cmd_log_record(port: &str, baud: u32, output_dir: &str, save_json: bool, 
     }
     event::emit_message(format, "log.record", MessageLevel::Info, "Press Ctrl+C to stop.")?;
 
-    let dispatcher = luatos_log::LogDispatcher::default_parsers();
     let format_clone = *format;
-
     let writer = std::sync::Mutex::new(writer);
     let line_count = std::sync::atomic::AtomicUsize::new(0);
-
-    luatos_serial::stream_log_lines(
+    let capture = Arc::new(Mutex::new(LogCapture::new(
+        pcap.no_pcap,
+        pcap.pcap_dir.as_deref().map(std::path::Path::new),
         port,
-        baud,
-        stop,
-        Box::new(move |line| {
-            let entry = dispatcher.parse(line);
-            if let Err(e) = event::emit_log_entry(&format_clone, "log.record", &entry) {
-                log::warn!("输出日志事件失败: {e}");
-            }
+        *format,
+        "log.record",
+    )?));
 
-            if let Ok(mut w) = writer.lock() {
-                let _ = w.write(&entry);
-                let count = line_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if count.is_multiple_of(50) {
-                    let _ = w.flush();
-                }
+    stream_mixed_logs(port, baud, stop, Some(capture.clone()), move |entry| {
+        if let Err(e) = event::emit_log_entry(&format_clone, "log.record", &entry) {
+            log::warn!("输出日志事件失败: {e}");
+        }
+        if let Ok(mut w) = writer.lock() {
+            let _ = w.write(&entry);
+            let count = line_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if count.is_multiple_of(50) {
+                let _ = w.flush();
             }
-        }),
-    )?;
+        }
+    })?;
 
+    if let Ok(mut capture) = capture.lock() {
+        capture.finish();
+    }
     event::emit_message(format, "log.record", MessageLevel::Info, format!("Recording stopped. Log saved to {}", text_path.display()))?;
     Ok(())
 }
@@ -616,8 +695,10 @@ pub fn capture_log_lines(
             Box::new(move |data| {
                 if let Ok(mut dec) = decoder.lock() {
                     if let Some(ref mut d) = *dec {
-                        for entry in d.feed(data) {
-                            push_entry(&outcome, &analyzer, &entry, &stop_for_cb, &keywords, &fmt);
+                        for frame in d.feed_frames(data) {
+                            if let luatos_log::SocFrame::Log(entry, _) = frame {
+                                push_entry(&outcome, &analyzer, &entry, &stop_for_cb, &keywords, &fmt);
+                            }
                         }
                     }
                 }
@@ -637,20 +718,13 @@ pub fn capture_log_lines(
         }
         res?;
     } else {
-        let dispatcher = luatos_log::LogDispatcher::default_parsers();
         let analyzer = Arc::new(Mutex::new(luatos_log::smart::SmartAnalyzer::new()));
         let outcome = outcome.clone();
         let stop_for_cb = stop.clone();
         let fmt = *format;
-        let res = luatos_serial::stream_log_lines(
-            &log_port,
-            baud,
-            stop.clone(),
-            Box::new(move |line| {
-                let entry = dispatcher.parse(line);
-                push_entry(&outcome, &analyzer, &entry, &stop_for_cb, &keywords, &fmt);
-            }),
-        );
+        let res = stream_mixed_logs(&log_port, baud, stop.clone(), None, move |entry| {
+            push_entry(&outcome, &analyzer, &entry, &stop_for_cb, &keywords, &fmt);
+        });
         if res.is_err() {
             stop.store(true, Ordering::Relaxed);
         }

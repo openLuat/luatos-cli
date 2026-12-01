@@ -6,6 +6,7 @@
 //   7z:  7z (0x37 0x7A 0xBC 0xAF)
 
 use anyhow::{bail, Context, Result};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::SocInfo;
@@ -31,7 +32,6 @@ pub enum SocFormat {
 pub fn detect_soc_format(soc_path: &str) -> Result<SocFormat> {
     let mut f = std::fs::File::open(soc_path).with_context(|| format!("Cannot open .soc: {soc_path}"))?;
     let mut magic = [0u8; 6];
-    use std::io::Read;
     f.read_exact(&mut magic).context("File too small to detect format")?;
     if magic[0] == 0x50 && magic[1] == 0x4B {
         Ok(SocFormat::Zip)
@@ -54,17 +54,17 @@ pub fn read_soc_info(soc_path: &str) -> Result<SocInfo> {
 fn read_soc_info_zip(soc_path: &str) -> Result<SocInfo> {
     let file = std::fs::File::open(soc_path)?;
     let mut archive = zip::ZipArchive::new(file).context("Not a valid ZIP")?;
-    let entry = archive.by_name("info.json").context("info.json not found")?;
-    let info: SocInfo = serde_json::from_reader(entry).context("Parse info.json")?;
-    Ok(info)
+    let mut entry = archive.by_name("info.json").context("info.json not found")?;
+    let mut data = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut data).context("Read info.json")?;
+    crate::info::parse_soc_info(&data).context("Parse info.json")
 }
 
 fn read_soc_info_7z(soc_path: &str) -> Result<SocInfo> {
     let file = std::fs::File::open(soc_path).with_context(|| format!("Cannot open: {soc_path}"))?;
     let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty()).context("Failed to read 7z archive")?;
     let data = reader.read_file("info.json").context("info.json not found in 7z")?;
-    let info: SocInfo = serde_json::from_slice(&data).context("Parse info.json")?;
-    Ok(info)
+    crate::info::parse_soc_info(&data).context("Parse info.json")
 }
 
 /// Extract a .soc archive (ZIP or 7z) to `out_dir` and parse its metadata.
@@ -89,7 +89,9 @@ fn unpack_soc_7z(soc_path: &str, out_dir: &Path) -> Result<UnpackedSoc> {
 }
 
 fn finalize_unpacked(out_dir: &Path) -> Result<UnpackedSoc> {
-    let info: SocInfo = serde_json::from_reader(std::fs::File::open(out_dir.join("info.json")).context("info.json missing")?).context("Parse info.json")?;
+    let info_path = out_dir.join("info.json");
+    let data = std::fs::read(&info_path).context("info.json missing")?;
+    let info: SocInfo = crate::info::parse_soc_info(&data).context("Parse info.json")?;
 
     let rom_path = out_dir.join(&info.rom.file);
 

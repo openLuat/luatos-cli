@@ -1,5 +1,6 @@
 use anyhow::Context;
-use luatos_soc::ChipFamily;
+use luatos_flash::f101::{F101Options, F101Report, ResetSource};
+use luatos_soc::{ChipFamily, F101Package, SocArchive};
 
 use crate::{
     cmd_log,
@@ -36,8 +37,15 @@ pub(crate) fn tail_log_after_flash(soc: &str, port: &str, timeout_secs: u64, for
 
     let info = luatos_soc::read_soc_info(soc)?;
     let chip = info.chip.chip_type.as_str();
-    let (use_binary_log, is_ec718, log_baud) = cmd_log::resolve_log_mode(chip, info.log_baud_rate());
-    let is_rda8910 = info.family() == ChipFamily::Rda8910;
+    let family = info.family();
+    let (use_binary_log, is_ec718, resolved_log_baud) = cmd_log::resolve_log_mode(chip, info.log_baud_rate());
+    // F101 的目标 UART 就是 115200 8N1 文本控制台，与其它家族的二进制日志口不同。
+    let log_baud = if family == ChipFamily::F101 {
+        luatos_flash::f101::uart::DEFAULT_BAUD
+    } else {
+        resolved_log_baud
+    };
+    let is_rda8910 = family == ChipFamily::Rda8910;
 
     let log_port: String = if is_ec718 {
         match luatos_flash::ec718::wait_for_log_port(15) {
@@ -80,8 +88,10 @@ pub(crate) fn tail_log_after_flash(soc: &str, port: &str, timeout_secs: u64, for
             Box::new(move |data| {
                 if let Ok(mut dec) = decoder.lock() {
                     if let Some(ref mut soc_dec) = *dec {
-                        for entry in soc_dec.feed(data) {
-                            let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
+                        for frame in soc_dec.feed_frames(data) {
+                            if let luatos_log::SocFrame::Log(entry, _) = frame {
+                                let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
+                            }
                         }
                     }
                 }
@@ -115,17 +125,10 @@ pub(crate) fn tail_log_after_flash(soc: &str, port: &str, timeout_secs: u64, for
             true, // RDA8910 log 口需要 DTR/RTS 拉高
         )?;
     } else {
-        let dispatcher = luatos_log::LogDispatcher::default_parsers();
         let fmt = *format;
-        luatos_serial::stream_log_lines(
-            &log_port,
-            log_baud,
-            stop,
-            Box::new(move |line| {
-                let entry = dispatcher.parse(line);
-                let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
-            }),
-        )?;
+        cmd_log::stream_mixed_logs(&log_port, log_baud, stop, None, move |entry| {
+            let _ = event::emit_log_entry(&fmt, "flash.run.tail", &entry);
+        })?;
     }
 
     Ok(())
@@ -140,8 +143,266 @@ fn esp32c3_port(port: &str) -> anyhow::Result<&str> {
 fn family_flash_supported(family: ChipFamily) -> bool {
     matches!(
         family,
-        ChipFamily::Bk72xx | ChipFamily::Xt804 | ChipFamily::Ccm4211 | ChipFamily::Ec718 | ChipFamily::Rda8910 | ChipFamily::Esp32c3
+        ChipFamily::Bk72xx | ChipFamily::Xt804 | ChipFamily::Ccm4211 | ChipFamily::Ec718 | ChipFamily::Rda8910 | ChipFamily::Esp32c3 | ChipFamily::F101
     )
+}
+
+// ─── F101（先 UART、必要时 FEL 修 Bootloader，全部编排在 luatos_flash::f101::workflow） ───
+
+/// F101 走控制器 EN 通道复位，不接受 RTS 复位。
+fn f101_reject_rts_reset(reset: &ResetArgs) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !reset.rts_reset,
+        "F101 不支持 --rts-reset：复位/进入 FEL 由 --control-port 的控制器 EN 通道完成，没有控制器时按提示人工复位"
+    );
+    Ok(())
+}
+
+/// F101 硬件前校验：选项（端口/速率/通道/FEL 选择器）先校验，再打开 .soc 并加载固件包。
+///
+/// 顺序固定为「参数 → 包 → 硬件」，任何配置或包错误都在打开串口之前报出。
+fn f101_prepare(soc: &str, port: &str, reset: &ResetArgs, baud: Option<u32>) -> anyhow::Result<(F101Package, SocArchive, F101Options)> {
+    f101_reject_rts_reset(reset)?;
+    let options = match baud {
+        Some(baud) => reset.f101_options(port).with_baud(baud),
+        None => reset.f101_options(port),
+    };
+    options.validate().context("F101 参数校验失败")?;
+    let mut archive = SocArchive::open(soc).context("打开 F101 .soc 失败")?;
+    let package = F101Package::load(&mut archive).context("加载 F101 固件包失败")?;
+    Ok((package, archive, options))
+}
+
+/// F101 脚本 overlay：以包内 LuaDB 为基准合并脚本目录（保留 corelib、保持源码）。
+fn f101_script_overlay(soc: &str, package: &F101Package, script_folders: Option<&[String]>, luac_debug: u8) -> anyhow::Result<Option<Vec<u8>>> {
+    let Some(folders) = script_folders.filter(|dirs| !dirs.is_empty()) else {
+        return Ok(None);
+    };
+    let partition = package.partition("script").context("F101 SOC 缺少 script 分区")?;
+    let mut archive = SocArchive::open(soc)?;
+    let base = package.image_bytes("script", &mut archive).context("F101 固件包缺少 script 镜像，无法以它为基准合并脚本")?;
+    let dirs: Vec<std::path::PathBuf> = folders.iter().map(std::path::PathBuf::from).collect();
+    let refs: Vec<&std::path::Path> = dirs.iter().map(|path| path.as_path()).collect();
+    let image = luatos_flash::script::merge_f101_scripts(&base, &refs, partition.size as usize, luac_debug)?;
+    Ok(Some(image))
+}
+
+/// F101 littlefs 镜像：块大小 4096，容量取包内 littlefs 分区。
+fn f101_littlefs_image(package: &F101Package, folders: &[String]) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(!folders.is_empty(), "F101 flash-fs 至少需要一个 --script 文件系统目录");
+    let partition = package.partition("littlefs").context("F101 SOC 缺少 littlefs 分区")?;
+    let size = usize::try_from(partition.size).context("F101 littlefs 分区容量超出 32 位")?;
+    let dirs: Vec<std::path::PathBuf> = folders.iter().map(std::path::PathBuf::from).collect();
+    let refs: Vec<&std::path::Path> = dirs.iter().map(|path| path.as_path()).collect();
+    let image = luatos_luadb::build::build_littlefs_image_from_dirs(&refs, size, 4096)?;
+    anyhow::ensure!(image.len() == size, "LittleFS 镜像 {} 字节与 F101 littlefs 分区 {} 字节不一致", image.len(), size);
+    Ok(image)
+}
+
+/// F101 报告输出：文本摘要与 JSON/JSONL 共用同一份实测证据。
+pub(crate) fn f101_emit_report(format: &OutputFormat, command: &str, result: &str, report: &F101Report) -> anyhow::Result<()> {
+    match format {
+        OutputFormat::Text => {
+            println!("F101 {} 完成", report.operation);
+            println!("  目标串口: {}", if report.port.is_empty() { "<未使用>" } else { report.port.as_str() });
+            if report.port.is_empty() {
+                println!("  传输速率: <不适用>（只走 USB FEL）");
+            } else {
+                println!("  传输速率: {}", report.baud);
+            }
+            match &report.control_port {
+                Some(control) => println!("  控制器:   {control}（CH{} EN / CH{} FEL）", report.en_channel, report.fel_channel),
+                None => println!(
+                    "  控制器:   <无，按提示人工复位/进入 FEL>（默认 CH{} EN / CH{} FEL）",
+                    report.en_channel, report.fel_channel
+                ),
+            }
+            if let Some(source) = &report.source_id {
+                println!("  source_id: {source}");
+            }
+            if let Some(fel) = &report.fel {
+                println!(
+                    "  FEL:      chip 0x{:08X} / BROM 0x{:08X} / 协议 {} / 入口 {} / 读回校验 {}",
+                    fel.chip_id,
+                    fel.firmware,
+                    fel.protocol,
+                    fel.entered_by,
+                    if fel.readback_verified { "通过" } else { "未确认" }
+                );
+            }
+            println!(
+                "  Bootloader: {}",
+                if report.bootloader_updated {
+                    "经 FEL 更新并读回校验"
+                } else {
+                    "未改动（UART 能力足够）"
+                }
+            );
+            for write in &report.writes {
+                println!(
+                    "  写入:     {} {} 字节 crc32=0x{:08X}（{}, {}, 读回{}）",
+                    write.partition,
+                    write.image_bytes,
+                    write.image_crc32,
+                    write.codec,
+                    if write.custom { "自定义镜像" } else { "包内镜像" },
+                    if write.readback_verified { "通过" } else { "未确认" }
+                );
+            }
+            for erase in &report.erases {
+                println!(
+                    "  擦除:     {} {} 字节（首扇区读回{}）",
+                    erase.partition,
+                    erase.erased_bytes,
+                    if erase.readback_verified { "通过" } else { "未确认" }
+                );
+            }
+            if let Some(boot) = &report.boot {
+                let reset = match boot.reset {
+                    ResetSource::Device => "设备 RESET",
+                    ResetSource::Controller => "控制器 EN",
+                    ResetSource::Manual => "人工复位",
+                    ResetSource::Automatic => "COMMIT 后自动启动（RESET 未成功）",
+                };
+                println!("  启动:     F101_BOOT source={} + F101_UART_READY={}（复位来源 {reset}）", boot.boot_source, boot.ready);
+            }
+            if !report.cleanup.errors.is_empty() {
+                println!("  清理:     {} 项未确认：{}", report.cleanup.errors.len(), report.cleanup.errors.join("; "));
+            }
+        }
+        OutputFormat::Json | OutputFormat::Jsonl => event::emit_result(format, command, result, report)?,
+    }
+    Ok(())
+}
+
+/// F101 全量刷机：整包镜像 + 可选自定义 script 完整镜像。
+///
+/// `script_overlay` 是调用方（`trun`）已经构建好的完整镜像；为 `None` 时按 `script_folders`
+/// 以包内 LuaDB 为基准合并。
+#[allow(clippy::too_many_arguments)]
+fn f101_flash_run(
+    soc: &str,
+    port: &str,
+    baud: Option<u32>,
+    script_folders: Option<&[String]>,
+    script_overlay: Option<&[u8]>,
+    luac_debug: u8,
+    step: u8,
+    format: &OutputFormat,
+    reset: &ResetArgs,
+    tail_log_secs: u64,
+) -> anyhow::Result<()> {
+    let command = "flash.run";
+    let (package, mut archive, options) = f101_prepare(soc, port, reset, baud)?;
+    let overlay = match script_overlay {
+        Some(bytes) => Some(bytes.to_vec()),
+        None => f101_script_overlay(soc, &package, script_folders, luac_debug)?,
+    };
+    if overlay.is_some() {
+        event::emit_message(format, command, MessageLevel::Info, "Applying script overlay...")?;
+    }
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    event::install_cancel_handler(format, command, &cancel);
+    let on_progress = make_progress_callback(format, command, step);
+    let report = match overlay.as_deref() {
+        Some(bytes) => luatos_flash::f101::run_with_script(&package, &mut archive, bytes, &options, &on_progress, cancel)?,
+        None => luatos_flash::f101::run(&package, &mut archive, &options, &on_progress, cancel)?,
+    };
+    f101_emit_report(format, command, "ok", &report)?;
+
+    if tail_log_secs > 0 {
+        tail_log_after_flash(soc, port, tail_log_secs, format)?;
+    }
+    Ok(())
+}
+
+/// F101 分区操作：script / flash-fs / clear-fs / clear-kv 全部走 workflow。
+#[allow(clippy::too_many_arguments)]
+fn f101_flash_partition(
+    op: &str,
+    soc: &str,
+    port: &str,
+    script_folders: Option<&[String]>,
+    luac_debug: u8,
+    step: u8,
+    format: &OutputFormat,
+    reset: &ResetArgs,
+) -> anyhow::Result<()> {
+    let command = format!("flash.{op}");
+    // 参数 → 包 → 硬件：任何配置/包错误都先于打开串口报出。
+    f101_reject_rts_reset(reset)?;
+    anyhow::ensure!(
+        matches!(op, "script" | "flash-fs" | "clear-fs" | "clear-kv"),
+        "F101 不支持 '{op}'：可用 flash script / flash-fs / clear-fs / clear-kv；flash-res、flash test、raw、dump 与 FOTA 本次不支持"
+    );
+    let options = reset.f101_options(port);
+    options.validate().context("F101 参数校验失败")?;
+    let mut archive = SocArchive::open(soc).context("打开 F101 .soc 失败")?;
+    let package = F101Package::load(&mut archive).context("加载 F101 固件包失败")?;
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    event::install_cancel_handler(format, &command, &cancel);
+    let on_progress = make_progress_callback(format, command.clone(), step);
+
+    let report = match op {
+        "script" => {
+            let overlay = f101_script_overlay(soc, &package, script_folders, luac_debug)?;
+            luatos_flash::f101::script(&package, &mut archive, overlay.as_deref(), &options, &on_progress, cancel)?
+        }
+        "clear-fs" => luatos_flash::f101::erase_partition(&package, &mut archive, &["littlefs"], &options, &on_progress, cancel)?,
+        "clear-kv" => luatos_flash::f101::erase_partition(&package, &mut archive, &["kv"], &options, &on_progress, cancel)?,
+        "flash-fs" => {
+            let folders = script_folders.context("F101 flash-fs 需要 --script <文件系统目录>")?;
+            let image = f101_littlefs_image(&package, folders)?;
+            luatos_flash::f101::write_partition(&package, &mut archive, "littlefs", Some(&image), &options, &on_progress, cancel)?
+        }
+        other => unreachable!("F101 只支持 script/flash-fs/clear-fs/clear-kv，收到 {other}"),
+    };
+    f101_emit_report(format, &command, "ok", &report)?;
+    Ok(())
+}
+
+/// F101 预编译脚本镜像（`--bin`）：完整自定义镜像，不与包内条目合并。
+fn f101_flash_script_data(
+    soc: &str,
+    port: &str,
+    script_data: &[u8],
+    on_progress: &luatos_flash::ProgressCallback,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reset: &ResetArgs,
+) -> anyhow::Result<()> {
+    let (package, mut archive, options) = f101_prepare(soc, port, reset, None)?;
+    luatos_flash::f101::script(&package, &mut archive, Some(script_data), &options, on_progress, cancel)?;
+    Ok(())
+}
+
+/// F101 只更新 Bootloader：单次 USB FEL（`workflow::bootloader_only`），不打开目标 UART。
+pub fn cmd_flash_bootloader(soc: &str, port: Option<&str>, step: u8, format: &OutputFormat, reset: &ResetArgs) -> anyhow::Result<()> {
+    let command = "flash.bootloader";
+    f101_reject_rts_reset(reset)?;
+    let info = luatos_soc::read_soc_info(soc)?;
+    anyhow::ensure!(
+        info.family() == ChipFamily::F101,
+        "flash bootloader 目前只支持 F101（当前芯片: {}）；其他芯片请使用 flash run",
+        info.chip.chip_type
+    );
+    if let Some(port) = port.filter(|value| !value.trim().is_empty()) {
+        log::info!("F101 bootloader 只走 USB FEL，--port {port} 不会被打开");
+    }
+    // Bootloader 只走 FEL：允许省略目标 UART。
+    let options = reset.f101_bootloader_options();
+    options.validate_bootloader_only().context("F101 Bootloader 参数校验失败")?;
+    let mut archive = SocArchive::open(soc).context("打开 F101 .soc 失败")?;
+    let package = F101Package::load(&mut archive).context("加载 F101 固件包失败")?;
+    package.require_image("bootloader").context("F101 固件包缺少 bootloader 镜像")?;
+
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    event::install_cancel_handler(format, command, &cancel);
+    let on_progress = make_progress_callback(format, command, step);
+    let report = luatos_flash::f101::bootloader_only(&package, &mut archive, &options, &on_progress, cancel)?;
+    f101_emit_report(format, command, "ok", &report)?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -175,6 +436,9 @@ pub fn cmd_flash_run(
 
     let info = luatos_soc::read_soc_info(soc)?;
     let family = info.family();
+    if family == ChipFamily::F101 {
+        return f101_flash_run(soc, port, baud, script_folders, None, luac_debug, step, format, reset, tail_log_secs);
+    }
     if family == ChipFamily::D126 {
         let overlay = match script_folders.filter(|folders| !folders.is_empty()) {
             Some(folders) => Some(build_d126_script_overlay(soc, &info, folders, luac_debug)?),
@@ -184,7 +448,7 @@ pub fn cmd_flash_run(
     }
     if !family_flash_supported(family) {
         anyhow::bail!(
-            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910, d126, esp32c3",
+            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910, d126, esp32c3, f101s3",
             info.chip.chip_type
         );
     }
@@ -217,7 +481,7 @@ fn flash_d126_scripts_from_soc(
             archive.read(&script_file).with_context(|| format!(".soc 中找不到脚本镜像 {script_file}"))?
         }
     };
-    cmd_flash_script_data(soc, selector, &data, on_progress, cancel)
+    cmd_flash_script_data(soc, selector, &data, on_progress, cancel, &ResetArgs::default())
 }
 
 /// 以 .soc 内的 `script.bin` 为基准，合并用户脚本目录（保留 corelib）。
@@ -339,6 +603,10 @@ pub fn cmd_flash_run_with_script(
 
     let info = luatos_soc::read_soc_info(soc)?;
     let family = info.family();
+    if family == ChipFamily::F101 {
+        // F101 的 overlay 是完整自定义镜像（不与包内条目合并），直接交给 workflow。
+        return f101_flash_run(soc, port, baud, None, script_overlay, luatos_luadb::LUAC_DEBUG_ALL, step, format, reset, tail_log_secs);
+    }
     if family == ChipFamily::D126 {
         anyhow::ensure!(baud.is_none(), "Air8609W USB 烧录不支持 --baud");
         anyhow::ensure!(!reset.rts_reset, "Air8609W USB 烧录不支持 --rts-reset");
@@ -354,7 +622,7 @@ pub fn cmd_flash_run_with_script(
     }
     if !family_flash_supported(family) {
         anyhow::bail!(
-            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910, d126, esp32c3",
+            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910, d126, esp32c3, f101s3",
             info.chip.chip_type
         );
     }
@@ -457,7 +725,7 @@ pub fn cmd_flash_run_with_script(
             }
         }
         // family_flash_supported 已在上方校验，其余族不可能到达这里
-        ChipFamily::Unknown | ChipFamily::Air6201 | ChipFamily::D126 => unreachable!("family_flash_supported 已校验芯片族"),
+        ChipFamily::Unknown | ChipFamily::Air6201 | ChipFamily::D126 | ChipFamily::F101 => unreachable!("family_flash_supported 已校验芯片族"),
     }
 
     if tail_log_secs > 0 {
@@ -521,6 +789,10 @@ pub fn cmd_flash_partition(
     let info = luatos_soc::read_soc_info(soc)?;
     let family = info.family();
 
+    if family == ChipFamily::F101 {
+        // F101 的分区/文件系统操作全部走 workflow（包内镜像或内存构建的自定义镜像）。
+        return f101_flash_partition(op, soc, port, script_folders, luac_debug, step, format, reset);
+    }
     if op == "flash-res" && family != ChipFamily::Bk72xx {
         anyhow::bail!("Resource download currently supports BK72xx only (chip: {})", info.chip.chip_type);
     }
@@ -542,7 +814,7 @@ pub fn cmd_flash_partition(
         if family == ChipFamily::Esp32c3 {
             anyhow::ensure!(!reset.rts_reset, "ESP32-C3 由烧录协议控制复位，无需 --rts-reset");
         }
-        cmd_flash_script_data(soc, port, &script, &on_progress, cancel)?;
+        cmd_flash_script_data(soc, port, &script, &on_progress, cancel, reset)?;
     } else {
         match family {
             ChipFamily::Bk72xx => match op {
@@ -631,6 +903,7 @@ pub fn cmd_flash_partition(
             ChipFamily::Unknown | ChipFamily::Air6201 => {
                 anyhow::bail!("Unsupported chip type: {}", info.chip.chip_type);
             }
+            ChipFamily::F101 => unreachable!("F101 已在上方分发到 workflow"),
         }
     }
 
@@ -686,6 +959,7 @@ pub fn cmd_flash_dump(soc: &str, port: &str, addr: Option<&str>, len: Option<&st
         anyhow::ensure!(addr.is_none() && len.is_none(), "Air8609W 不支持 --addr/--len，请使用 --partition");
         return dump_d126_partition(soc, port, partition, output, step, format);
     }
+    anyhow::ensure!(info.family() != ChipFamily::F101, "F101 暂不支持 flash dump：本次不提供按地址读回通道");
     anyhow::ensure!(partition.is_none(), "--partition 仅用于 Air8609W");
     let addr = addr.context("缺少 --addr")?;
     let len = len.context("缺少 --len")?;
@@ -818,6 +1092,10 @@ pub fn cmd_flash_raw(
 
     let info = luatos_soc::read_soc_info(soc)?;
     let family = info.family();
+    anyhow::ensure!(
+        family != ChipFamily::F101,
+        "F101 暂不支持 flash raw：Bootloader 请用 'flash bootloader'（USB FEL），其余分区请用 flash run/script/flash-fs"
+    );
     // 芯片族 → raw 协议只走 from_family 一处；受保护区间按协议区分，避免两个 match 各自维护一份分发表。
     let chip = RawChip::from_family(family).with_context(|| {
         format!(
@@ -960,6 +1238,10 @@ pub fn cmd_flash_test(
     let info = luatos_soc::read_soc_info(soc)?;
     let chip = info.chip.chip_type.clone();
     let family = info.family();
+    if family == ChipFamily::F101 {
+        // 先拒绝，避免落到 build_script_overlay 的 F101 合并入口。
+        anyhow::bail!("F101 的 'flash test' 本次不支持：请先用 'flash run' 烧录，再单独用 'log view' 抓日志（F101 目标 UART 默认 115200）");
+    }
     let port = if family == ChipFamily::Esp32c3 { esp32c3_port(port)? } else { port };
     let (_, _, log_br) = cmd_log::resolve_log_mode(chip.as_str(), info.log_baud_rate());
     let overlay = build_script_overlay(script_folders, &info, family, luac_debug)?;
@@ -995,6 +1277,9 @@ pub fn cmd_flash_test(
         }
         ChipFamily::D126 => {
             anyhow::bail!("Air8609W 的 'flash test' 尚未实现：USB 升级口与 UART0 日志口是分开的；请先用 'flash run' 烧录，再单独用 'log view' 抓 UART0");
+        }
+        ChipFamily::F101 => {
+            anyhow::bail!("F101 的 'flash test' 本次不支持：请先用 'flash run' 烧录，再单独用 'log view' 抓日志（F101 目标 UART 默认 115200）");
         }
         ChipFamily::Unknown | ChipFamily::Air6201 | ChipFamily::Rda8910 => {
             anyhow::bail!("Unsupported chip type for flash test: {}", info.chip.chip_type);
@@ -1283,9 +1568,14 @@ pub(crate) fn cmd_flash_script_data(
     script_data: &[u8],
     on_progress: &luatos_flash::ProgressCallback,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    args: &ResetArgs,
 ) -> anyhow::Result<()> {
     let info = luatos_soc::read_soc_info(soc)?;
     let family = info.family();
+    if family == ChipFamily::F101 {
+        // `--bin` 就是完整自定义镜像：不再与包内条目合并。
+        return f101_flash_script_data(soc, port, script_data, on_progress, cancel, args);
+    }
     if family == ChipFamily::D126 {
         luatos_flash::script::validate_script_image_for_family(family, &info, script_data.len())?;
         return flash_d126_partition_bytes(soc, "scripts", script_data, port, on_progress, cancel);
@@ -1320,7 +1610,7 @@ pub(crate) fn cmd_flash_script_data(
             let boot_port = luatos_flash::rda8910::auto_enter_boot_mode(Some(port), on_progress)?;
             luatos_flash::rda8910::flash_script_rda8910(soc, &boot_port, script_data, on_progress, cancel)?;
         }
-        ChipFamily::D126 | ChipFamily::Esp32c3 | ChipFamily::Unknown | ChipFamily::Air6201 => {
+        ChipFamily::D126 | ChipFamily::Esp32c3 | ChipFamily::Unknown | ChipFamily::Air6201 | ChipFamily::F101 => {
             anyhow::bail!(
                 "--bin script flash not supported for chip '{}'. Use 'flash run' or the SDK's upgcmd instead.",
                 info.chip.chip_type
@@ -1333,12 +1623,28 @@ pub(crate) fn cmd_flash_script_data(
 
 /// 刷写预编译的 script.bin（跳过 Lua 编译）
 /// 适用于用 Luatools 等外部工具编译的脚本镜像
-pub fn cmd_flash_script_bin(soc: &str, port: &str, bin_path: &str, on_progress: &luatos_flash::ProgressCallback) -> anyhow::Result<()> {
+pub fn cmd_flash_script_bin(
+    soc: &str,
+    port: &str,
+    bin_path: &str,
+    on_progress: &luatos_flash::ProgressCallback,
+    reset: &ResetArgs,
+    format: &OutputFormat,
+) -> anyhow::Result<Option<F101Report>> {
     use std::sync::{atomic::AtomicBool, Arc};
 
     let script_data = std::fs::read(bin_path).with_context(|| format!("无法读取脚本镜像: {bin_path}"))?;
+    if luatos_soc::read_soc_info(soc)?.family() == ChipFamily::F101 {
+        let (package, mut archive, options) = f101_prepare(soc, port, reset, None)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Ctrl-C 必须能中断 F101 流程，并让 workflow 的收尾（释放控制器通道）照常执行。
+        event::install_cancel_handler(format, "flash.script", &cancel);
+        let report = luatos_flash::f101::script(&package, &mut archive, Some(&script_data), &options, on_progress, cancel)?;
+        return Ok(Some(report));
+    }
     let cancel = Arc::new(AtomicBool::new(false));
-    cmd_flash_script_data(soc, port, &script_data, on_progress, cancel)
+    cmd_flash_script_data(soc, port, &script_data, on_progress, cancel, reset)?;
+    Ok(None)
 }
 
 pub fn print_script_result(format: &OutputFormat) -> anyhow::Result<()> {
@@ -1392,9 +1698,16 @@ mod tests {
             let soc = dir.path().join(format!("{chip}.soc"));
             luatos_soc::pack_soc_zip(&source, soc.to_str().unwrap()).unwrap();
             let progress: luatos_flash::ProgressCallback = Box::new(|_| {});
-            let error = cmd_flash_script_bin(soc.to_str().unwrap(), "INVALID_PORT", bin.to_str().unwrap(), &progress)
-                .unwrap_err()
-                .to_string();
+            let error = cmd_flash_script_bin(
+                soc.to_str().unwrap(),
+                "INVALID_PORT",
+                bin.to_str().unwrap(),
+                &progress,
+                &ResetArgs::default(),
+                &OutputFormat::Text,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(error.contains("512000 字节"), "{error}");
             assert!(error.contains("超过分区容量（409600 字节"), "{error}");
         }
@@ -1422,6 +1735,277 @@ mod tests {
             .unwrap_err();
             assert!(error.to_string().contains(expected), "{error:#}");
         }
+    }
+
+    /// 构造 F101 分区化 .soc：`with_images` 为假时只写 info.json（用于纯参数校验测试）。
+    fn write_f101_soc(dir: &std::path::Path, with_images: bool) -> std::path::PathBuf {
+        use sha2::{Digest, Sha256};
+
+        fn sha256_hex(data: &[u8]) -> String {
+            format!("{:x}", Sha256::digest(data))
+        }
+
+        let source = dir.join("f101-source");
+        std::fs::create_dir_all(&source).unwrap();
+        let base_script = luatos_luadb::pack_luadb(&[
+            luatos_luadb::LuadbEntry {
+                filename: "sys.lua".into(),
+                data: b"-- sdk sys".to_vec(),
+            },
+            luatos_luadb::LuadbEntry {
+                filename: "sysplus.lua".into(),
+                data: b"-- sdk sysplus".to_vec(),
+            },
+            luatos_luadb::LuadbEntry {
+                filename: "board_io.lua".into(),
+                data: b"-- sdk board_io".to_vec(),
+            },
+            luatos_luadb::LuadbEntry {
+                filename: "main.lua".into(),
+                data: b"print('sdk demo')".to_vec(),
+            },
+        ])
+        .unwrap();
+        let files: [(&str, &str, (u32, u32), Vec<u8>); 4] = [
+            ("bootloader", "bootloader.bin", (0x000000, 0x010000), vec![0x11u8; 4096]),
+            ("app", "app.img", (0x010000, 0x20000), vec![0x22u8; 8192]),
+            ("script", "script.bin", (0x030000, 0x10000), base_script),
+            ("res", "default-regular.ttf", (0x040000, 0x10000), vec![0x33u8; 1024]),
+        ];
+        let partitions: serde_json::Map<String, serde_json::Value> = [
+            ("bootloader", (0x000000u32, 0x010000u32)),
+            ("app", (0x010000, 0x20000)),
+            ("script", (0x030000, 0x10000)),
+            ("res", (0x040000, 0x10000)),
+            ("kv", (0x050000, 0x10000)),
+            ("littlefs", (0x060000, 0x10000)),
+        ]
+        .into_iter()
+        .map(|(name, (offset, size))| (name.to_string(), serde_json::json!({"offset": offset, "size": size})))
+        .collect();
+        let images: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(partition, file, (offset, size), data)| {
+                serde_json::json!({
+                    "partition": partition,
+                    "file": file,
+                    "offset": offset,
+                    "size": size,
+                    "bytes": data.len(),
+                    "sha256": sha256_hex(data),
+                })
+            })
+            .collect();
+        let info = serde_json::json!({
+            "format": "f101s3-partitioned-soc-v1",
+            "firmware_type": 101,
+            "chip": {"type": "f101s3"},
+            "source_id": "f101-cli-test",
+            "flash_size": 0x100000u32,
+            "erase_size": 4096u32,
+            "partitions": partitions,
+            "images": images,
+        });
+        std::fs::write(source.join("info.json"), info.to_string()).unwrap();
+        if with_images {
+            for (_, file, _, data) in &files {
+                std::fs::write(source.join(file), data).unwrap();
+            }
+        }
+        let path = dir.join("f101.soc");
+        luatos_soc::pack_soc_zip(&source, path.to_str().unwrap()).unwrap();
+        path
+    }
+
+    /// F101 参数校验必须早于硬件访问：`--rts-reset`、非法速率、控制器与目标同口。
+    #[test]
+    fn f101_rejects_bad_options_before_opening_any_port() {
+        let dir = tempfile::tempdir().unwrap();
+        // 只有 info.json 的包：任何走到「加载固件包」的路径都会报缺镜像，可用来证明校验顺序。
+        let soc = write_f101_soc(dir.path(), false);
+        let soc = soc.to_str().unwrap();
+
+        let rts = ResetArgs {
+            rts_reset: true,
+            ..ResetArgs::default()
+        };
+        let error = cmd_flash_run(soc, "PR_TEST_NO_SERIAL_PORT", None, None, 99, 10, &OutputFormat::Text, &rts, 0).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("--rts-reset"), "{error}");
+
+        let error = cmd_flash_run(soc, "PR_TEST_NO_SERIAL_PORT", Some(9600), None, 99, 10, &OutputFormat::Text, &ResetArgs::default(), 0).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("速率"), "{error}");
+
+        let same_port = ResetArgs {
+            control_port: Some("pr_test_no_serial_port".to_string()),
+            ..ResetArgs::default()
+        };
+        let error = cmd_flash_run(soc, "PR_TEST_NO_SERIAL_PORT", None, None, 99, 10, &OutputFormat::Text, &same_port, 0).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("不能是同一个端口"), "{error}");
+
+        let error = cmd_flash_run(soc, "", None, None, 99, 10, &OutputFormat::Text, &ResetArgs::default(), 0).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("未指定 F101 目标串口"), "{error}");
+    }
+
+    /// F101 的 run/script/--bin/flash-fs 都必须在合并脚本、构建镜像之后才尝试打开串口。
+    #[test]
+    fn f101_generic_flows_reach_port_open_only_after_package_and_script_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let soc = write_f101_soc(dir.path(), true);
+        let soc = soc.to_str().unwrap();
+        let scripts = dir.path().join("lua");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::write(scripts.join("main.lua"), b"print('user main')").unwrap();
+        let folders = vec![scripts.to_str().unwrap().to_string()];
+        let fs_dir = dir.path().join("fs");
+        std::fs::create_dir(&fs_dir).unwrap();
+        std::fs::write(fs_dir.join("readme.txt"), b"hello").unwrap();
+
+        let error = cmd_flash_run(soc, "PR_TEST_NO_SERIAL_PORT", None, Some(&folders), 99, 10, &OutputFormat::Text, &ResetArgs::default(), 0).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("打开 F101 目标串口"), "run 应走到打开目标串口：{error}");
+
+        let error = cmd_flash_partition("script", soc, "PR_TEST_NO_SERIAL_PORT", Some(&folders), 99, 10, &OutputFormat::Text, &ResetArgs::default()).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("打开 F101 目标串口"), "script 应走到打开目标串口：{error}");
+        assert!(!error.contains("corelib"), "合并脚本不得因为 corelib 报错：{error}");
+
+        let bin = dir.path().join("custom-script.bin");
+        std::fs::write(&bin, vec![0x5Au8; 1024]).unwrap();
+        let progress: luatos_flash::ProgressCallback = Box::new(|_| {});
+        let error = cmd_flash_script_bin(soc, "PR_TEST_NO_SERIAL_PORT", bin.to_str().unwrap(), &progress, &ResetArgs::default(), &OutputFormat::Text).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("打开 F101 目标串口"), "--bin 应走到打开目标串口：{error}");
+
+        let fs_folders = vec![fs_dir.to_str().unwrap().to_string()];
+        let error = cmd_flash_partition(
+            "flash-fs",
+            soc,
+            "PR_TEST_NO_SERIAL_PORT",
+            Some(&fs_folders),
+            99,
+            10,
+            &OutputFormat::Text,
+            &ResetArgs::default(),
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("打开 F101 目标串口"), "flash-fs 应走到打开目标串口：{error}");
+
+        for op in ["clear-fs", "clear-kv"] {
+            let error = cmd_flash_partition(op, soc, "PR_TEST_NO_SERIAL_PORT", None, 99, 10, &OutputFormat::Text, &ResetArgs::default()).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("打开 F101 目标串口"), "{op} 应走到打开目标串口：{error}");
+        }
+    }
+
+    /// F101 明确不支持的入口必须直接 bail，且不能落入 legacy 脚本/分区路径。
+    #[test]
+    fn f101_unsupported_operations_bail_with_f101_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let soc = write_f101_soc(dir.path(), true);
+        let soc = soc.to_str().unwrap();
+
+        let error = cmd_flash_partition("flash-res", soc, "PR_TEST_NO_SERIAL_PORT", None, 99, 10, &OutputFormat::Text, &ResetArgs::default()).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("F101 不支持 'flash-res'"), "{error}");
+
+        let error = cmd_flash_test(soc, "PR_TEST_NO_SERIAL_PORT", None, None, 99, 1, &[], &[], 10, &OutputFormat::Text).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("'flash test' 本次不支持"), "{error}");
+
+        // 带脚本目录也必须先拒绝，不能落到 F101 合并入口。
+        let scripts = dir.path().join("lua");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("main.lua"), b"print('x')").unwrap();
+        let folders = vec![scripts.to_str().unwrap().to_string()];
+        let error = cmd_flash_test(soc, "PR_TEST_NO_SERIAL_PORT", None, Some(&folders), 99, 1, &[], &[], 10, &OutputFormat::Text).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("'flash test' 本次不支持"), "{error}");
+        assert!(!error.contains("merge_f101_scripts"), "{error}");
+
+        let error = cmd_flash_dump(soc, "PR_TEST_NO_SERIAL_PORT", Some("0x0"), Some("16"), None, "out.bin", 10, &OutputFormat::Text).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("F101 暂不支持 flash dump"), "{error}");
+
+        let file = dir.path().join("payload.bin");
+        std::fs::write(&file, vec![0u8; 16]).unwrap();
+        let error = cmd_flash_raw(
+            soc,
+            "PR_TEST_NO_SERIAL_PORT",
+            "0x1000",
+            file.to_str().unwrap(),
+            false,
+            false,
+            false,
+            None,
+            true,
+            10,
+            &OutputFormat::Text,
+        )
+        .unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("F101 暂不支持 flash raw"), "{error}");
+
+        let storage = crate::storage_args::StorageArgs {
+            clear_kv: true,
+            ..Default::default()
+        };
+        let error = cmd_flash_storage(soc, "PR_TEST_NO_SERIAL_PORT", None, None, true, 99, 10, &OutputFormat::Text, &storage).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("F101 暂不支持"), "{error}");
+    }
+
+    /// `soc info` 对 F101 走分区化展示（文本）并保留 JSON 结构。
+    #[test]
+    fn soc_info_handles_f101_without_legacy_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let soc = write_f101_soc(dir.path(), true);
+        let soc = soc.to_str().unwrap();
+        crate::cmd_soc::cmd_soc_info(soc, &OutputFormat::Text).expect("F101 soc info 文本输出");
+        crate::cmd_soc::cmd_soc_info(soc, &OutputFormat::Json).expect("F101 soc info JSON 输出");
+        let info = luatos_soc::read_soc_info(soc).unwrap();
+        let f101 = info.f101_meta().expect("F101 元数据");
+        assert_eq!(f101.format, "f101s3-partitioned-soc-v1");
+        assert_eq!(f101.firmware_type, 101);
+        assert_eq!(f101.source_id.as_deref(), Some("f101-cli-test"));
+        assert_eq!(f101.partitions.len(), 6);
+        assert_eq!(f101.images.len(), 4);
+    }
+
+    /// 真实 SDK F101 包的只读回归（不存在则跳过）：全程内存，不访问硬件。
+    #[test]
+    fn real_f101_sdk_soc_is_readable_without_hardware() {
+        const REAL_SOC: &str = r"D:\github\luatos-sdk-f101s3\projects\luatos\out\windows-101\LuatOS-SoC_V1001_F101S3_101.soc";
+        if !std::path::Path::new(REAL_SOC).exists() {
+            eprintln!("Skipping: {REAL_SOC} not found");
+            return;
+        }
+        crate::cmd_soc::cmd_soc_info(REAL_SOC, &OutputFormat::Text).expect("真实包 soc info");
+        let mut archive = SocArchive::open(REAL_SOC).expect("打开真实 F101 包");
+        let package = F101Package::load(&mut archive).expect("加载真实 F101 包");
+        package.require_run_images().expect("完整 run 所需镜像齐全");
+
+        // 以真实 script.bin 为基准合并一个最小用户目录：保持 corelib 与源码。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.lua"), b"print('real sdk')").unwrap();
+        let folders = vec![dir.path().to_str().unwrap().to_string()];
+        let overlay = f101_script_overlay(REAL_SOC, &package, Some(&folders), 99)
+            .expect("合并真实包脚本")
+            .expect("有脚本目录必须返回镜像");
+        assert!(overlay.len() <= package.partition("script").unwrap().size as usize, "合并结果不能超过 script 分区");
+        let entries = luatos_luadb::parse_luadb(&overlay).expect("合并结果是合法 LuaDB");
+        let names: Vec<&str> = entries.iter().map(luatos_luadb::LuadbEntry::basename).collect();
+        assert!(names.contains(&"board_io.lua"), "真实包 corelib 必须保留: {names:?}");
+        assert!(names.contains(&"main.lua"));
+        assert_eq!(
+            entries.iter().find(|entry| entry.basename() == "main.lua").unwrap().data,
+            b"print('real sdk')",
+            "F101 合并保持源码"
+        );
     }
 
     fn write_zero_capacity_soc(dir: &std::path::Path, chip: &str) -> std::path::PathBuf {
@@ -1514,6 +2098,7 @@ mod tests {
         assert!(family_flash_supported(ChipFamily::Ec718));
         assert!(family_flash_supported(ChipFamily::Rda8910));
         assert!(family_flash_supported(ChipFamily::Esp32c3));
+        assert!(family_flash_supported(ChipFamily::F101), "F101 走 workflow 分发");
         assert!(!family_flash_supported(ChipFamily::Air6201));
         assert!(!family_flash_supported(ChipFamily::Unknown));
     }
@@ -1590,6 +2175,10 @@ pub fn cmd_flash_storage(
     anyhow::ensure!(
         family != ChipFamily::Esp32c3,
         "ESP32-C3 暂不支持文件系统/FSKV 组合烧录选项（--fs-mode / --fs-dir / --clear-kv）"
+    );
+    anyhow::ensure!(
+        family != ChipFamily::F101,
+        "F101 暂不支持 --fs-mode / --fs-dir / --clear-kv / --dry-run：请改用 flash flash-fs、flash clear-fs、flash clear-kv"
     );
     let command = if full { "flash.run" } else { "flash.script" };
     event::emit_message(format, command, MessageLevel::Info, "Preparing filesystem and validating partitions...")?;

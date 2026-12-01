@@ -6,8 +6,54 @@ All notable changes to this project will be documented in this file.
 
 ### 新增
 
+#### ESP32-C3 烧录
+
 - ESP32-C3 支持 `flash run`、`flash script` 和 `flash test`。直接读取 `luatos-soc-esp32` 生成的 `.soc`，可烧录包内镜像、用 Lua 目录覆盖脚本，或单独写入现成的 LuaDB 镜像。
 - 通过原生 Rust 实现 ESP32-C3 ROM 串口协议，支持 UART 桥接和内置 USB Serial/JTAG。烧录前校验包内布局，写入后比对设备端 MD5，单独更新脚本时先校验板上分区表。使用方法见 [ESP32-C3 烧录](docs/esp32c3-flash-protocol.md)。
+
+#### 日志口 IP 抓包
+
+- Air1601/Air1602/Air1603/Air1604 与 Air8101 的 `cmd=21` IP 记录统一分流；BK 文本/A5 混流不会把二进制帧打印成乱码。
+- `log view`、`log view-binary`、`log record` 收到首条合法 IP 记录后自动生成 PCAPNG，按网卡保存接口、RX/TX、原长/截取长和设备时间映射，单文件 200 MiB 轮转。
+- 新增 `--no-pcap` 与 `--pcap-dir <目录>`；`trun` 和刷机后续接只分流，不自动建文件。详见 `docs/netdrv-ip-capture.md`。
+
+#### F101S3（101 分区固件包）
+
+- `luatos-flash` 新增 `f101` 模块：USB 原生 FEL（`1F3A:EFE8`，AWUC/AWUS 与 FEL 命令按 xfel v1.4.0 实现，MIT）+ 115200 串口加载器（`00 | COBS(帧头+载荷+CRC32) | 00`），支持 deflate、1/2/6 Mbps 与设备整区读回。
+- `flash run` 按「先 UART、必要时 FEL 只修 Bootloader、随后全部走 UART」编排：只有握手失败或缺少本次操作必需的能力位才访问 FEL；协议版本为 0 或高于 2 直接报错，不降级、不按 hash 猜版本。
+- 分区职责固定：FEL 只写 `bootloader`；UART 写 `app`/`script`/`res`/`kv`/`littlefs`，其中 `res` 先申请单次维护写，`kv`/`littlefs` 支持独立擦除；`bootloader`/`upgrade` 明确拒绝 UART 写入。
+- `BEGIN` 兼容三种长度：app 明文 8 字节、app deflate 16 字节、其它分区 20 字节（含分区 ID）；`COMMIT` 不重发，只有设备返回 `OK`（整区擦写并读回）才记为成功。
+- `flash bootloader` 只走 USB FEL，可省略 `--port`；`flash script`/`flash-fs`/`clear-fs`/`clear-kv` 接入同一套 workflow。`--rts-reset` 对 F101 直接报错。
+- 新增扁平参数 `--control-port`/`--en-channel`/`--fel-channel`/`--fel-device`：有控制器时 CH3 EN / CH4 FEL 全自动复位与进入 FEL，没有控制器时在同一条命令里给出人工操作提示并继续等待；用过的通道在成功与失败路径都会释放，释放未确认会显式报错。
+- 启动证据只认 `F101_BOOT source=<source_id>` 与 `F101_UART_READY`；`RESET` 应答、控制器 ACK、FEL 枚举与 `F101CTL HASHFW`（已停用）都不作为启动判据。`RESET` 失败时继续等待 `COMMIT` 后的自动启动标记，复位来源记为 `automatic`。
+- **每个分区 `COMMIT` 成功后设备进入 `COMMITTED`**（除 `RESET` 外命令都 `BAD_SEQUENCE`，约 2 秒后自动启动），因此每次写下一个分区都会重新打开串口、复位、重新握手与切速；Bootloader 镜像还要通过宿主端 eGON 结构校验（长度/对齐/magic/长度字段/`JAL` 目标/BROM 校验和）才会进 USB。
+- `.soc` 新增 `f101s3-partitioned-soc-v1` 格式（`firmware_type=101`）：分区/镜像元数据、镜像字节数与 SHA-256 在访问硬件前全部校验，`soc info` 打印分区与镜像表。
+- 新增 `f101`/`f101s3` 型号帮助（`guide model --model f101`）与用户文档 `docs/models/f101s3.md`，协议细节见 `docs/f101-flash-protocol.md`；脚本合并保留 `board_io.lua`/`sys.lua`/`sysplus.lua` 三个 corelib，脚本保持源码。
+- 本次不支持 F101S4、`flash raw`/`dump`/`flash-res`/`test` 与 FOTA；PD5/DOWN（GPIO 101）禁止操作。
+- 验证状态：2026-11-30 人工真机已完成 FEL Bootloader 读回、2 Mbps UART 的 app/script/res 读回、匹配 `source_id` 的软件复位启动及断电冷启动与连续心跳；全自动需外接光耦控制器，当前控制器不在线，尚未做无人值守实机验收。
+
+### 移除
+
+- 移除 `luatos-log-ffi` crate、C ABI 示例/文档及 Release 动态库产物；`luatos-log` 的 Rust 日志解析能力保持不变。
+
+### 修复
+
+#### F101S3：逐分区重连、更严格的硬件前校验
+
+- **每个分区 `COMMIT` 成功后都必须真正复位再重新握手**：设备进入 `COMMITTED` 后除 `RESET` 外所有命令都回 `BAD_SEQUENCE`（同一会话的 `HELLO` 仍应答，但 `PARTINFO` 不行；换新会话号再 `HELLO` 不清 `phase`，不同会话号的帧会被忽略），约 2 秒后还会自动启动。`flash run` 因此改成「写一个分区 → 丢弃旧会话 → 重新打开串口 → EN 复位/人工提示 → `HELLO` 与能力复核 → 重新切速 → 写下一个」，`app → script → res` 顺序不变；写 `res` 之后不再重连，启动验证（`RESET` + 等待标记）留在最后一次会话上。假加载器同步按真机 `main.c` 建模：`open_loader` 只让旧会话失效，`COMMITTED` 只由 `RESET` 或 `ctl:3:on`（EN 复位/断电）解除，并有「重开会话不解 `COMMITTED`」的护栏测试。
+- 重连与 FEL 之后的回连统一改成**先打开串口、再 EN 复位**，避免复位后到主机开始读之间的 `HELLO` 丢掉。
+- `BAUD` 之前先做主机侧速率预检（切到目标速率再立刻切回 115200）；预检失败不发送 `BAUD`，不会出现设备已切速、主机还停在 115200 的失联。
+- FEL 探测改为 `Result<bool>` + `FelProbeError` 分类：只有「一个 `1F3A:EFE8` 都没有」返回 `false`；多设备歧义、`--fel-device` 未命中、chip id 不符是 fatal 立即报错；枚举、打开（权限/占用）、版本握手/传输失败标成可重试，在配置窗口内继续轮询、超时带上最后一次错误。控制器的 `enter_fel` 与人工等待共用同一分类，udev/Windows 枚举竞态不再被误判成致命错误。
+- Bootloader 烧录新增**宿主端 eGON 校验**（与 SDK `main.c::boot_image_valid` 对齐）：长度 ≥ 8192 且按 8192 对齐、不超分区容量、`image+4` 是 `eGON.BT0`、长度字段等于实际字节数、首指令是 `JAL` 且跳转目标在 `[0x40, size)`、BROM 校验和（第 3 个字按 `0x5f0a6c39` 计入）。任何一条不符都在打开 USB 之前拒绝，不再只靠 SHA-256。
+- `RESET` 失败不再直接判失败：继续等待 `COMMIT` 后的自动启动标记，报告新增复位来源 `automatic`（“COMMIT 后自动启动（RESET 未成功）”），不虚称 RESET 成功。
+- F101 `flash script --bin` 安装 Ctrl-C 取消处理器（`cmd_flash_script_bin` 增加 `OutputFormat` 参数），取消后控制器通道清理照常执行；F101 Bootloader 烧录完成只报普通 100% 进度，终态统一由 workflow/CLI 拥有。
+- `trun` 对 F101 明确报「本次不支持」，不再落到 legacy `rom.fs` 容量错误或生成缺 corelib 的镜像。
+- 无控制器时的人工等待窗口从 30 秒提高到 **120 秒**（握手与 FEL 两个默认），避免动作慢一点就被误判成「没有 Bootloader」而去擦写 FEL。
+
+#### EC7xx：防止多板连接时烧错设备
+
+- 自动选择遇到多个物理设备时停止并列出端口；显式选择运行态端口后按 USB 插口跟踪 Boot 口。
+- 全量和仅脚本烧录均在首次写入前核对 Boot ROM 芯片族，再由 AgentBoot 验证 Flash 容量；包内脚本和替换脚本均按实际镜像大小检查分区边界，超限时提示字节差额。
 
 ## [1.12.0] - 2026-11-16
 

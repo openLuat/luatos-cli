@@ -11,6 +11,7 @@ pub enum ChipFamily {
     Air6201, // 外置 SPI Flash
     D126,    // Air8609W / ArtInChip
     Esp32c3, // Espressif ESP32-C3
+    F101,    // F101S3（分区化 SOC，T-Head FEL 烧录）
     Unknown, // 未识别
 }
 
@@ -27,6 +28,7 @@ impl ChipFamily {
             "air6201" => ChipFamily::Air6201,
             "d126" | "d126fcr" | "artinchip" => ChipFamily::D126,
             "esp32c3" | "esp32-c3" => ChipFamily::Esp32c3,
+            "f101" | "f101s3" => ChipFamily::F101,
             _ => ChipFamily::Unknown,
         }
     }
@@ -52,6 +54,7 @@ impl ChipFamily {
             ChipFamily::Air6201 => "air6201",
             ChipFamily::D126 => "d126",
             ChipFamily::Esp32c3 => "esp32c3",
+            ChipFamily::F101 => "f101s3",
             ChipFamily::Unknown => "unknown",
         }
     }
@@ -106,6 +109,8 @@ mod tests {
         assert_eq!(ChipFamily::from_chip_type("esp32c3"), ChipFamily::Esp32c3);
         assert_eq!(ChipFamily::from_chip_type("ESP32-C3"), ChipFamily::Esp32c3);
         assert_eq!(ChipFamily::from_chip_type("esp32"), ChipFamily::Unknown);
+        assert_eq!(ChipFamily::from_chip_type("f101"), ChipFamily::F101);
+        assert_eq!(ChipFamily::from_chip_type("f101s3"), ChipFamily::F101);
     }
 
     /// 大小写不敏感。
@@ -114,6 +119,7 @@ mod tests {
         assert_eq!(ChipFamily::from_chip_type("AIR8101"), ChipFamily::Bk72xx);
         assert_eq!(ChipFamily::from_chip_type("Bk72xx"), ChipFamily::Bk72xx);
         assert_eq!(ChipFamily::from_chip_type("Ec7XX"), ChipFamily::Ec718);
+        assert_eq!(ChipFamily::from_chip_type("F101S3"), ChipFamily::F101);
     }
 
     /// 未知名映射到 Unknown。
@@ -139,6 +145,7 @@ mod tests {
         assert!(!ChipFamily::Rda8910.uses_binary_log());
         assert!(!ChipFamily::Air6201.uses_binary_log());
         assert!(!ChipFamily::D126.uses_binary_log());
+        assert!(!ChipFamily::F101.uses_binary_log());
         assert!(!ChipFamily::Unknown.uses_binary_log());
     }
 
@@ -150,6 +157,8 @@ mod tests {
         assert_eq!(ChipFamily::Unknown.to_string(), "unknown");
         assert_eq!(ChipFamily::Rda8910.to_string(), "rda8910");
         assert_eq!(ChipFamily::D126.name(), "d126");
+        assert_eq!(ChipFamily::F101.name(), "f101s3");
+        assert_eq!(ChipFamily::F101.to_string(), "f101s3");
     }
 
     /// family() 基于 chip.chip_type 归一化。

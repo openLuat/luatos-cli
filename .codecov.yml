@@ -10,8 +10,6 @@ coverage:
         threshold: 5%
 
 ignore:
-  # C ABI 导出层 — 依赖外部 FFI 调用环境
-  - "crates/luatos-log-ffi"
   # 硬件串口操作 — 需要真实设备
   - "crates/luatos-serial"
   # 硬件刷机协议实现 — 需要真实设备

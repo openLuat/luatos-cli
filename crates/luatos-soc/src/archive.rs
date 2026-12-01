@@ -46,7 +46,7 @@ impl SocArchive {
                 let mut reader = sevenz_rust2::ArchiveReader::new(file, sevenz_rust2::Password::empty()).context("Not a valid 7z")?;
                 let names: Vec<String> = reader.archive().files.iter().filter(|f| !f.is_directory()).map(|f| f.name().to_string()).collect();
                 let data = reader.read_file("info.json").context("info.json not found")?;
-                let info: SocInfo = serde_json::from_slice(&data).context("Parse info.json")?;
+                let info: SocInfo = crate::info::parse_soc_info(&data).context("Parse info.json")?;
                 Ok(Self {
                     info,
                     names,
@@ -86,9 +86,10 @@ impl SocArchive {
 }
 
 fn read_zip_entry_json(archive: &mut zip::ZipArchive<File>, name: &str) -> Result<SocInfo> {
-    let entry = archive.by_name(name).with_context(|| format!("{name} not found"))?;
-    let info: SocInfo = serde_json::from_reader(entry)?;
-    Ok(info)
+    let mut entry = archive.by_name(name).with_context(|| format!("{name} not found"))?;
+    let mut data = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut data).with_context(|| format!("read {name}"))?;
+    crate::info::parse_soc_info(&data)
 }
 
 #[cfg(test)]

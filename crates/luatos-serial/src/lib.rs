@@ -125,7 +125,7 @@ pub type LineCallback = Box<dyn Fn(&str) + Send>;
 ///
 /// 当行缓冲达到 [`MAX_LINE_BYTES`] 仍无换行符时，丢弃超长行并清空缓冲，
 /// 防止无换行的数据流让 `line_buf` 无限增长耗尽内存；超长丢弃只警告一次。
-fn feed_log_bytes(data: &[u8], line_buf: &mut Vec<u8>, overflow_warned: &mut bool, mut on_line: impl FnMut(&str)) {
+pub fn feed_log_bytes(data: &[u8], line_buf: &mut Vec<u8>, overflow_warned: &mut bool, mut on_line: impl FnMut(&str)) {
     for &b in data {
         if b == b'\n' {
             let text = String::from_utf8_lossy(line_buf).trim_end_matches('\r').to_string();

@@ -59,6 +59,14 @@ const GUIDES: &[ModelGuide] = &[
         docs_path: "docs\\models\\air6208-xt804.md",
     },
     ModelGuide {
+        key: "f101s3",
+        aliases: &["f101", "f101s3"],
+        description: "F101S3（101 分区固件包；USB FEL 刷 Bootloader + 串口加载器写 app/script/res/kv/littlefs）",
+        flash_example: "luatos-cli flash run --soc LuatOS-SoC_V1001_F101S3_101.soc --port COM36 --control-port COM15",
+        log_example: "luatos-cli log view --port COM36 --baud 115200",
+        docs_path: "docs\\models\\f101s3.md",
+    },
+    ModelGuide {
         key: "d126",
         aliases: &["air8609w", "d126", "d126fcr", "artinchip"],
         description: "Air8609W（D126，ArtInChip；支持 .soc、USB 烧录、脚本合并与 LFTA FOTA）",
@@ -179,6 +187,15 @@ mod tests {
     fn guide_lookup_is_case_insensitive() {
         let guide = super::find_model_guide("air8000").expect("expected guide");
         assert_eq!(guide.key, "air8000");
+    }
+
+    #[test]
+    fn f101_aliases_share_guide() {
+        for name in ["F101", "f101s3", "F101S3"] {
+            let guide = super::find_model_guide(name).expect("F101 应有型号指南");
+            assert_eq!(guide.key, "f101s3");
+            assert_eq!(guide.docs_path, "docs\\models\\f101s3.md");
+        }
     }
 
     #[test]
