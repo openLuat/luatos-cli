@@ -73,10 +73,11 @@ fn print_f101_info(path: &str, f101: &luatos_soc::F101Info) {
     println!("SOC File: {path}");
     println!("  Chip:        {}", f101.chip.chip_type);
     println!("  Format:      {}", f101.format);
-    println!("  Firmware:    {}（F101S3 101 固件包）", f101.firmware_type);
+    let model = if f101.is_s4() { "F101S4" } else { "F101S3" };
+    println!("  Firmware:    {}（{model} 101 固件包）", f101.firmware_type);
     match f101.source_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
         Some(source) => println!("  Source ID:   {source}"),
-        None => println!("  Source ID:   <缺失：无法核对 F101_BOOT source=>"),
+        None => println!("  Source ID:   <缺失：无法核对启动标记 source=>"),
     }
     println!(
         "  Flash:       {} 字节（{} MiB），擦除块 {} 字节",

@@ -12,7 +12,7 @@ pub enum ChipFamily {
     D126,    // Air8609W / ArtInChip
     Esp32c3, // Espressif ESP32-C3
     Esp32s3, // Espressif ESP32-S3
-    F101,    // F101S3（分区化 SOC，T-Head FEL 烧录）
+    F101,    // F101S3 / F101S4（分区化 SOC，T-Head FEL 烧录）
     Unknown, // 未识别
 }
 
@@ -30,7 +30,7 @@ impl ChipFamily {
             "d126" | "d126fcr" | "artinchip" => ChipFamily::D126,
             "esp32c3" | "esp32-c3" => ChipFamily::Esp32c3,
             "esp32s3" | "esp32-s3" => ChipFamily::Esp32s3,
-            "f101" | "f101s3" => ChipFamily::F101,
+            "f101" | "f101s3" | "f101s4" => ChipFamily::F101,
             _ => ChipFamily::Unknown,
         }
     }
@@ -122,6 +122,7 @@ mod tests {
         assert_eq!(ChipFamily::from_chip_type("esp32"), ChipFamily::Unknown);
         assert_eq!(ChipFamily::from_chip_type("f101"), ChipFamily::F101);
         assert_eq!(ChipFamily::from_chip_type("f101s3"), ChipFamily::F101);
+        assert_eq!(ChipFamily::from_chip_type("f101s4"), ChipFamily::F101);
     }
 
     /// 大小写不敏感。
@@ -131,6 +132,7 @@ mod tests {
         assert_eq!(ChipFamily::from_chip_type("Bk72xx"), ChipFamily::Bk72xx);
         assert_eq!(ChipFamily::from_chip_type("Ec7XX"), ChipFamily::Ec718);
         assert_eq!(ChipFamily::from_chip_type("F101S3"), ChipFamily::F101);
+        assert_eq!(ChipFamily::from_chip_type("F101S4"), ChipFamily::F101);
     }
 
     /// 未知名映射到 Unknown。

@@ -4,7 +4,8 @@
 //! - BK7258：basename 合并，必要时加 BK CRC16
 //! - XT804：basename 扁平 LuaDB（不加 XT804 镜像头）
 //! - CCM4211 / EC718 / RDA8910：basename 合并
-//! - D126 / F101：以 `.soc` 内的 LuaDB 为基准，保留 SDK corelib 后合并用户脚本
+//! - D126：以 `.soc` 内的 LuaDB 为基准保留 Air8609W corelib 后合并用户脚本
+//! - F101：`--script` 从用户目录构建完整脚本镜像（`.lua` 编译为 64 位 luac；不读取包内 `script.bin`）
 //!
 //! 该模块不创建任何临时文件；`ctx.json` 等附加条目以 [`LuadbEntry`] 内存条目传入。
 
@@ -44,7 +45,7 @@ pub fn build_script_image(family: ChipFamily, script_dirs: &[&Path], info: &SocI
             luatos_luadb::build::build_script_image_with_entries(script_dirs, extra_entries, info.script_use_luac(), info.script_bitw(), info.use_bkcrc(), luac_debug)
         }
         ChipFamily::D126 => bail!("Air8609W 脚本镜像需要以 .soc 内的 script.bin 为基准合并 corelib，请使用 merge_d126_scripts"),
-        ChipFamily::F101 => bail!("F101 脚本镜像需要以 .soc 内的 script.bin 为基准合并 corelib，请使用 merge_f101_scripts"),
+        ChipFamily::F101 => bail!("F101 脚本镜像必须按固件包的 script 分区容量构建，请走 F101 刷机流程"),
         ChipFamily::Unknown | ChipFamily::Air6201 => bail!("脚本镜像构建不支持芯片族 {:?}", family),
     }
 }
@@ -81,47 +82,6 @@ pub fn merge_d126_scripts(base_image: &[u8], script_dirs: &[&Path], partition_si
     let mut image = luatos_luadb::pack_luadb(&merged)?;
     anyhow::ensure!(image.len() <= partition_size, "脚本镜像 {} 字节超过分区大小 {} 字节", image.len(), partition_size);
     image.resize(partition_size, 0xFF);
-    Ok(image)
-}
-
-/// F101 脚本分区必须从固件包内保留的 LuatOS corelib 文件。
-///
-/// 这些文件由 F101 SDK 打进 `script.bin`；CLI 覆盖应用脚本时从 `.soc` 的现有镜像中保留它们。
-pub const F101_CORELIB: [&str; 3] = ["board_io.lua", "sys.lua", "sysplus.lua"];
-
-/// 以 `.soc` 内的 `script.bin`（LuaDB）为基准，合并用户脚本目录（F101）。
-///
-/// 只保留基准镜像里的 [`F101_CORELIB`] 三个 corelib 条目，其余条目全部来自 `script_dirs`；
-/// 用户脚本保持源码原样打包（不做 luac 编译），按 basename 去重并排序。分区剩余空间
-/// 不填充，容量检查完全在内存完成——镜像就是最终要写入的字节。
-pub fn merge_f101_scripts(base_image: &[u8], script_dirs: &[&Path], partition_size: usize, luac_debug: u8) -> Result<Vec<u8>> {
-    anyhow::ensure!(!script_dirs.is_empty(), "F101 脚本合并至少需要一个脚本目录");
-    let base = luatos_luadb::parse_luadb(base_image).context("解析 .soc 内的 script.bin 失败")?;
-    let fresh = luatos_luadb::build::collect_script_entries(script_dirs).context("读取 F101 脚本目录失败")?;
-    // F101 合并保持源码，`luac_debug` 只用于与其它芯片的 CLI 参数保持一致。
-    log::debug!("F101 脚本合并保持源码，luac_debug={luac_debug} 不参与编译");
-
-    let mut merged: Vec<LuadbEntry> = base.into_iter().filter(|entry| F101_CORELIB.contains(&entry.basename())).collect();
-    for name in F101_CORELIB {
-        anyhow::ensure!(merged.iter().any(|entry| entry.basename() == name), "script.bin 缺少 F101 corelib: {name}");
-    }
-
-    // 用户条目扁平化为 basename：后指定目录的同名文件覆盖前一个，corelib 始终取自固件包。
-    let mut user_entries = std::collections::BTreeMap::<String, Vec<u8>>::new();
-    for entry in fresh {
-        let name = entry.basename().to_string();
-        if F101_CORELIB.contains(&name.as_str()) {
-            log::warn!("F101 corelib {name} 来自固件包，已忽略脚本目录中的同名文件");
-            continue;
-        }
-        user_entries.insert(name, entry.data);
-    }
-    merged.extend(user_entries.into_iter().map(|(filename, data)| LuadbEntry { filename, data }));
-    merged.sort_by(|a, b| a.basename().cmp(b.basename()));
-
-    let image = luatos_luadb::pack_luadb(&merged)?;
-    // 与其它芯片共用容量判定口径；F101 不做 luac/CRC 变换，写入粒度就是 1 字节。
-    crate::ensure_image_fits(image.len(), partition_size as u64, 1)?;
     Ok(image)
 }
 
@@ -208,104 +168,7 @@ mod tests {
         let error = build_script_image(ChipFamily::Air6201, &[], &info("air6201"), 99, &[], false).unwrap_err();
         assert!(error.to_string().contains("不支持芯片族"));
         let error = build_script_image(ChipFamily::F101, &[], &info("f101s3"), 99, &[], false).unwrap_err();
-        assert!(error.to_string().contains("merge_f101_scripts"), "{error}");
-    }
-
-    /// F101 基准包：三个 corelib 加一个旧应用脚本（模拟 SDK 自带的 demo）。
-    fn f101_base() -> Vec<u8> {
-        luatos_luadb::pack_luadb(&[
-            LuadbEntry {
-                filename: "sys.lua".into(),
-                data: b"-- sdk sys".to_vec(),
-            },
-            LuadbEntry {
-                filename: "sysplus.lua".into(),
-                data: b"-- sdk sysplus".to_vec(),
-            },
-            LuadbEntry {
-                filename: "board_io.lua".into(),
-                data: b"-- sdk board_io".to_vec(),
-            },
-            LuadbEntry {
-                filename: "main.lua".into(),
-                data: b"print('sdk demo')".to_vec(),
-            },
-            LuadbEntry {
-                filename: "demo_lib.lua".into(),
-                data: b"return 1".to_vec(),
-            },
-        ])
-        .unwrap()
-    }
-
-    /// 用户脚本目录替换非 corelib 条目、main.lua 被替换、board_io.lua 从固件包保留。
-    #[test]
-    fn f101_merge_replaces_main_and_keeps_corelib_source() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("main.lua"), b"print('user main')").unwrap();
-        std::fs::write(dir.path().join("extra.lua"), b"return 42").unwrap();
-
-        let image = merge_f101_scripts(&f101_base(), &[dir.path()], 64 * 1024, 99).unwrap();
-        assert!(image.len() < 64 * 1024, "F101 脚本镜像不填充整个分区: {}", image.len());
-
-        let entries = luatos_luadb::parse_luadb(&image).unwrap();
-        let names: Vec<&str> = entries.iter().map(LuadbEntry::basename).collect();
-        assert_eq!(names, vec!["board_io.lua", "extra.lua", "main.lua", "sys.lua", "sysplus.lua"], "按 basename 排序");
-        let by_name = |name: &str| entries.iter().find(|entry| entry.basename() == name).unwrap().data.clone();
-        assert_eq!(by_name("main.lua"), b"print('user main')", "main.lua 必须被用户版本替换");
-        assert_eq!(by_name("board_io.lua"), b"-- sdk board_io", "board_io.lua 必须从固件包保留");
-        assert_eq!(by_name("sys.lua"), b"-- sdk sys");
-        assert!(!names.contains(&"demo_lib.lua"), "固件包里的旧应用脚本必须被丢弃");
-        assert_eq!(by_name("extra.lua"), b"return 42", "用户脚本保持源码，不做 luac 编译");
-    }
-
-    /// 同名文件只保留一个，且后指定的目录覆盖前一个。
-    #[test]
-    fn f101_merge_dedupes_same_basename_by_later_directory() {
-        let first = tempfile::tempdir().unwrap();
-        let second = tempfile::tempdir().unwrap();
-        std::fs::write(first.path().join("main.lua"), b"print('first')").unwrap();
-        std::fs::write(second.path().join("main.lua"), b"print('second')").unwrap();
-        std::fs::create_dir_all(first.path().join("sub")).unwrap();
-        std::fs::write(first.path().join("sub").join("lib.lua"), b"return 'lib'").unwrap();
-
-        let image = merge_f101_scripts(&f101_base(), &[first.path(), second.path()], 64 * 1024, 99).unwrap();
-        let entries = luatos_luadb::parse_luadb(&image).unwrap();
-        let mains: Vec<&LuadbEntry> = entries.iter().filter(|entry| entry.basename() == "main.lua").collect();
-        assert_eq!(mains.len(), 1, "同名 main.lua 只能出现一次");
-        assert_eq!(mains[0].data, b"print('second')", "后指定目录覆盖前一个");
-        assert!(entries.iter().any(|entry| entry.basename() == "lib.lua"), "子目录文件扁平化为 basename");
-    }
-
-    /// 固件包缺 corelib 时必须拒绝，而不是生成跑不起来的脚本分区。
-    #[test]
-    fn f101_merge_rejects_missing_corelib() {
-        let base = luatos_luadb::pack_luadb(&[
-            LuadbEntry {
-                filename: "sys.lua".into(),
-                data: b"-- sys".to_vec(),
-            },
-            LuadbEntry {
-                filename: "main.lua".into(),
-                data: b"print('x')".to_vec(),
-            },
-        ])
-        .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("main.lua"), b"print('y')").unwrap();
-        let error = merge_f101_scripts(&base, &[dir.path()], 64 * 1024, 99).unwrap_err().to_string();
-        assert!(error.contains("corelib"), "{error}");
-        assert!(error.contains("board_io.lua"), "{error}");
-    }
-
-    /// 容量检查在全内存完成：超出分区立即报错，不做填充。
-    #[test]
-    fn f101_merge_rejects_image_larger_than_partition() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("main.lua"), vec![b'a'; 8192]).unwrap();
-        let error = merge_f101_scripts(&f101_base(), &[dir.path()], 1024, 99).unwrap_err().to_string();
-        assert!(error.contains("超过分区容量"), "{error}");
-        assert!(!error.contains("corelib"), "超限报错不能混淆为 corelib 缺失: {error}");
+        assert!(error.to_string().contains("按固件包的 script 分区容量构建"), "{error}");
     }
 
     #[test]

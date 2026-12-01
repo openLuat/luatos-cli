@@ -337,12 +337,11 @@ fn cmd_trun_validate(testcase: &str, luatos_root: Option<&str>, format: &OutputF
 
 /// `trun` 的脚本构建走 legacy 打包路径（`rom.fs` 容量 + 目录合并）。
 ///
-/// F101 的 script 分区必须以固件包内 LuaDB（含 corelib）为基准合并，legacy 路径生成的
-/// 镜像既缺 corelib、容量语义也不一样，因此在这里直接拒绝，而不是让它走到半路才报
-/// 「rom.fs 容量」或生成一个刷上去跑不起来的镜像。
+/// F101 的脚本由 `flash run` / `flash script` 按固件包 `script` 分区容量构建，legacy 的
+/// `rom.fs` 路径不适用，因此在这里直接拒绝，而不是让它走到半路才报「rom.fs 容量」。
 fn ensure_trun_family_supported(family: ChipFamily, chip: &str) -> Result<()> {
     if family == ChipFamily::F101 {
-        bail!("trun 本次不支持 F101（{chip}）：F101 的 script 分区必须以固件包内的 LuaDB（含 corelib）为基准合并，请改用 flash run / flash script");
+        bail!("trun 本次不支持 F101（{chip}）：legacy rom.fs 路径不适用于 F101，请用 flash run / flash script");
     }
     Ok(())
 }
@@ -729,15 +728,15 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"image");
     }
 
-    /// trun 明确拒绝 F101：不能落 legacy rom.fs 容量错误，也不能生成缺 corelib 的镜像。
+    /// trun 明确拒绝 F101：legacy rom.fs 打包路径不适用，不能落到它的容量错误。
     #[test]
     fn trun_rejects_f101_explicitly() {
         let err = ensure_trun_family_supported(ChipFamily::F101, "f101s3").unwrap_err();
         let text = format!("{err:#}");
         assert!(text.contains("本次不支持 F101"), "{text}");
-        assert!(text.contains("corelib"), "{text}");
+        assert!(text.contains("legacy rom.fs 路径不适用于 F101"), "{text}");
         assert!(text.contains("flash run"), "{text}");
-        assert!(!text.contains("rom.fs"), "不能落 legacy rom.fs 容量错误：{text}");
+        assert!(!text.contains("分区容量"), "不能落 legacy rom.fs 容量错误：{text}");
         // 其它家族不受影响。
         assert!(ensure_trun_family_supported(ChipFamily::Bk72xx, "bk72xx").is_ok());
         assert!(ensure_trun_family_supported(ChipFamily::Ec718, "ec7xx").is_ok());

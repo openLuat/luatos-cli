@@ -3,33 +3,41 @@
 //! 用户硬性流程（顺序不可调换）：
 //! 1. 先释放 FEL 并让目标回到 Bootloader UART，发 `HELLO` 并按操作检查能力位；
 //! 2. 只有「握手失败（无 Bootloader/超时）」或「缺少当前操作所需能力」才通过 FEL
-//!    **只**更新 Bootloader 并读回校验，其他分区此时零写入；
-//! 3. 随后复位回 UART，重新握手并再次确认能力，app/script/res/littlefs/kv 全部走 UART；
+//!    **只**更新 Bootloader 并读回校验，其他分区此时零写入（FEL 仅适用于 F101S3；
+//!    F101S4 在 UART 入口直接报错，绝不尝试 FEL）；
+//! 3. 随后复位回 UART，重新握手并再次确认能力，app/script/littlefs/kv 全部走 UART
+//!    （res 只在显式写 res 时使用，完整 run 不写）；
 //! 4. 能力足够时不得访问 FEL；协议版本高于 2、端口打开失败等配置/兼容错误直接返回，不降级。
+//!
+//! F101S3/S4 的完整 run 一致：只要求分区读写、只写 app/script（旧 S3 包的 res 会被忽略）。
+//! F101S4 没有 FEL 恢复路径：握手失败或能力不足时直接返回含 `F101S4` 的错误，
+//! 绝不枚举 FEL、绝不写 SPI NOR；`bootloader_only` 对 S4 在访问任何硬件之前就被拒绝。
 //!
 //! 设备每成功 `COMMIT` 一个分区就进入 `COMMITTED`：除 `RESET` 外所有命令都返回
 //! `BAD_SEQUENCE`（同一会话的 `HELLO` 仍会应答，`PARTINFO` 不行；换新会话号再 `HELLO`
 //! 会被设备忽略，`phase` 不会因此改变），约 2 秒后还会自动启动。因此只要后面还有分区
-//! 要写，就必须丢弃旧会话、重新打开串口、**真正复位**（EN 脉冲/断电/人工复位）再重新
-//! 握手（[`Session::reenter_loader`]）；只换会话号清不掉 `COMMITTED`。
+//! 要写，就必须丢弃旧会话、重新打开串口、**真正复位**（目标串口 RTS 脉冲/EN 脉冲/断电/人工复位）
+//! 再重新握手（[`Session::reenter_loader`]）；只换会话号清不掉 `COMMITTED`。
 //! 启动验证则留在最后一次 `COMMIT` 的会话上。
-//! 所有「复位 + 握手」都遵循「先打开串口、再 EN 脉冲」，避免漏掉复位后的第一轮 `HELLO`。
+//! 所有「复位 + 握手」都遵循「先打开串口、再复位（RTS/EN 脉冲）」，避免漏掉复位后的第一轮 `HELLO`。
 //!
 //! `run`/`script`/`write_partition`/`erase_partition` 共用同一套入口策略；`bootloader_only`
 //! 只走 FEL，不打开目标 UART。
-//! 有控制器时全自动（CH3 EN / CH4 FEL）；没有控制器时在同一条命令里通过
+//! 配置了 [`F101Options::rts_reset`] 时，复位就是目标串口自己的 RTS→RESET 脉冲（同一条 UART，
+//! 不重开串口）；否则有控制器时全自动（CH3 EN / CH4 FEL），没有控制器时在同一条命令里通过
 //! [`ProgressCallback`] 给出人工操作提示并继续等待，而不是要求用户换一条命令。
 //!
-//! 启动证据只认 `F101_BOOT source=<source_id>` 与 `F101_UART_READY`；`F101CTL HASHFW`
-//! 已停用，因此不作为任何判定条件。控制器/设备的 ACK 也不等于硬件状态，最终都以
-//! UART HELLO 与 FEL 枚举复查为准。
+//! 启动证据只认 `F101_BOOT`/`F101_CSDK_BOOT source=<source_id>` 与
+//! `F101_UART_READY`/`F101_CSDK_READY`（两代标记都接受，就绪标记不能由启动行顶替）；
+//! `F101CTL HASHFW` 已停用，因此不作为任何判定条件。控制器/设备的 ACK 也不等于硬件状态，
+//! 最终都以 UART HELLO 与 FEL 枚举复查为准。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-use luatos_soc::{F101Package, SocArchive};
+use luatos_soc::{F101Package, SocArchive, F101_RUN_PARTITIONS};
 use serde::Serialize;
 
 use crate::f101::controller::{ChannelPair, Controller, ResetControl, EN_FEL_HOLD, EN_PULSE};
@@ -57,16 +65,19 @@ pub const DEFAULT_EN_CHANNEL: u8 = 3;
 /// 默认 FEL 通道。
 pub const DEFAULT_FEL_CHANNEL: u8 = 4;
 
-/// 无控制器时，握手前的人工提示。
+/// 没有控制器且未配置 RTS 复位时，握手前的人工提示。
 pub const PROMPT_UART_NO_CONTROLLER: &str = "无控制器：请保持 FEL 松开，手动 EN 复位或断电重新上电；本程序会持续握手，直到收到 Bootloader 的 HELLO";
 /// 无控制器时，进入 FEL 的人工提示。
 pub const PROMPT_FEL_MANUAL_ENTER: &str = "无控制器：请按住 FEL 触点，再手动 EN 复位或断电重新上电；检测到 1F3A:EFE8 后本工具会提示松开 FEL";
 /// 检测到 FEL 设备后要求松手的提示（松手后还要复查设备仍在）。
 pub const PROMPT_FEL_MANUAL_RELEASE: &str = "已检测到 F101 FEL 设备（1F3A:EFE8）：请松开 FEL 触点，本工具复查设备仍在后继续";
-/// FEL 更新完成后要求人工复位回 UART 的提示。
+/// FEL 更新完成后（未配置 RTS 复位时）要求人工复位回 UART 的提示。
 pub const PROMPT_FEL_MANUAL_RESET: &str = "Bootloader 已通过 FEL 更新：请再次手动 EN 复位或断电重新上电，回到 Bootloader UART；本程序会继续握手";
-/// 无 RESET 能力且没有控制器时，等待启动标记前的提示。
-pub const PROMPT_BOOT_MANUAL_RESET: &str = "加载器不支持软件复位且没有控制器：请手动 EN 复位或断电重新上电，本工具等待 F101_BOOT 与 F101_UART_READY 标记";
+/// 无 RESET 能力、未配置 RTS 且没有控制器时，等待启动标记前的提示。
+pub const PROMPT_BOOT_MANUAL_RESET: &str =
+    "加载器不支持软件复位且没有控制器：请手动 EN 复位或断电重新上电，本工具等待启动行（F101_CSDK_BOOT/F101_BOOT）与就绪标记（F101_CSDK_READY/F101_UART_READY）";
+/// F101S4 没有 FEL 恢复路径：Bootloader 必须是设备上已安装的兼容版本，失败时只报错不碰 USB。
+const S4_NO_FEL_RECOVERY: &str = "F101S4 不支持通过 FEL 恢复 Bootloader：请确认已安装兼容 Bootloader、RTS→RESET 接线与 UART 连接";
 
 /// 握手失败后的重试间隔（每轮 `HELLO` 自身还有重发窗口）。
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(50);
@@ -80,12 +91,14 @@ const MANUAL_FEL_RELEASE_SETTLE: Duration = Duration::from_millis(800);
 /// 顶层刷机选项（CLI 直接填充）。
 #[derive(Debug, Clone)]
 pub struct F101Options {
-    /// 目标 UART（烧录/日志口，8N1，DTR/RTS 低）。
+    /// 目标 UART（烧录/日志口，8N1；DTR 恒为低，RTS 只在配置 RTS 复位时脉冲）。
     pub port: String,
     /// 握手后的传输速率；默认 115200，允许 1/2/6 Mbps。
     pub baud: u32,
     /// 外部光耦控制器串口（9600 8N1）；`None` 表示人工复位/进 FEL。
     pub control_port: Option<String>,
+    /// 目标串口 RTS→RESET 复位的脉宽；`Some` 时同一 UART 上脉冲 RTS（与 `control_port` 互斥）。
+    pub rts_reset: Option<Duration>,
     /// 控制器 EN 通道（核心电源）。
     pub en_channel: u8,
     /// 控制器 FEL 通道。
@@ -108,6 +121,7 @@ impl Default for F101Options {
             port: String::new(),
             baud: DEFAULT_BAUD,
             control_port: None,
+            rts_reset: None,
             en_channel: DEFAULT_EN_CHANNEL,
             fel_channel: DEFAULT_FEL_CHANNEL,
             fel_device: None,
@@ -145,7 +159,8 @@ impl F101Options {
         self.validate_with_port(true)
     }
 
-    /// `bootloader_only` 只走 USB FEL，不打开目标 UART，因此允许省略目标串口。
+    /// `bootloader_only` 只走 USB FEL（仅 F101S3），不打开目标 UART，因此允许省略目标串口；
+    /// F101S4 会在任何硬件访问之前被拒绝。
     pub fn validate_bootloader_only(&self) -> Result<F101Config> {
         self.validate_with_port(false)
     }
@@ -161,6 +176,14 @@ impl F101Options {
                 !control.eq_ignore_ascii_case(port),
                 "控制器串口与目标串口不能是同一个端口（{port}）：控制器是 9600 8N1 的光耦板，目标口是 115200 8N1 烧录口"
             );
+        }
+        let rts_reset = self.rts_reset;
+        if let Some(pulse) = rts_reset {
+            ensure!(
+                control_port.is_none(),
+                "F101 RTS 复位与控制器串口不能同时配置：RTS 复位脉冲目标串口自己的 RESET 线，控制器则在独立串口上做 EN 脉冲，请只选一种复位方式"
+            );
+            ensure!(!pulse.is_zero(), "F101 RTS 复位脉宽必须大于 0ms（当前 {}ms）", pulse.as_millis());
         }
         ensure!(
             SUPPORTED_BAUDS.contains(&self.baud),
@@ -184,6 +207,7 @@ impl F101Options {
             port: port.to_string(),
             baud: self.baud,
             control_port,
+            rts_reset,
             channels,
             fel_device,
             uart_timeout: self.uart_timeout,
@@ -203,6 +227,8 @@ pub struct F101Config {
     pub baud: u32,
     /// 控制器串口。
     pub control_port: Option<String>,
+    /// 目标串口 RTS 复位脉宽（`None` 表示不启用）。
+    pub rts_reset: Option<Duration>,
     /// EN/FEL 通道。
     pub channels: ChannelPair,
     /// FEL USB 选择器。
@@ -222,7 +248,8 @@ pub struct F101Config {
 /// 一次刷机请求。所有 `Some` 镜像都是调用方已经准备好的完整镜像字节。
 #[derive(Debug, Clone)]
 pub enum F101Request<'a> {
-    /// 整包刷机：必要时 FEL 修 Bootloader，然后 UART 写 app/script/res 并验证启动。
+    /// 整包刷机：S3 必要时 FEL 修 Bootloader，然后 UART 写 app/script 并验证启动；
+    /// S4 不走 FEL，同样只写 app/script。完整 run 不再写 res。
     Run {
         /// 可选的 script 自定义完整镜像；`None` 时用固件包内镜像。
         script_overlay: Option<&'a [u8]>,
@@ -244,7 +271,8 @@ pub enum F101Request<'a> {
         /// 分区名列表。
         partitions: &'a [&'a str],
     },
-    /// 只通过 USB FEL 更新 Bootloader，不打开目标 UART。
+    /// 只通过 USB FEL 更新 Bootloader（仅 F101S3），不打开目标 UART；
+    /// F101S4 在访问硬件之前直接报不支持。
     BootloaderOnly,
 }
 
@@ -286,6 +314,8 @@ pub struct F101Report {
     pub baud: u32,
     /// 控制器串口（无控制器时为 `null`）。
     pub control_port: Option<String>,
+    /// 目标串口 RTS→RESET 复位脉宽（毫秒）；未配置 `--rts-reset` 时为 `null`。
+    pub rts_reset_ms: Option<u64>,
     /// 控制器 EN 通道（核心电源）。
     pub en_channel: u8,
     /// 控制器 FEL 通道。
@@ -319,6 +349,7 @@ impl F101Report {
             port: config.port.clone(),
             baud: config.baud,
             control_port: config.control_port.clone(),
+            rts_reset_ms: config.rts_reset.map(|pulse| pulse.as_millis() as u64),
             en_channel: config.channels.en,
             fel_channel: config.channels.fel,
             source_id,
@@ -437,6 +468,8 @@ impl EraseRecord {
 pub enum ResetSource {
     /// 设备自己的 `RESET` 命令（可选能力）。
     Device,
+    /// 目标串口 RTS→RESET 脉冲（同一条 UART，不重开串口）。
+    Rts,
     /// 控制器 EN 脉冲。
     Controller,
     /// 人工 EN 复位/重新上电。
@@ -450,9 +483,9 @@ pub enum ResetSource {
 pub struct BootRecord {
     /// 期望的构建 source_id。
     pub source_id: String,
-    /// `F101_BOOT source=` 实际值（已与期望比对）。
+    /// 启动行（`F101_BOOT` 或 `F101_CSDK_BOOT`）的 `source=` 实际值（已与期望比对）。
     pub boot_source: String,
-    /// 是否捕获 `F101_UART_READY`。
+    /// 是否捕获就绪标记（`F101_UART_READY` 或 `F101_CSDK_READY`）。
     pub ready: bool,
     /// 复位来源。
     pub reset: ResetSource,
@@ -510,6 +543,8 @@ pub trait LoaderSession {
     fn erase_partition(&mut self, package: &F101Package, partition: &str, on_progress: &ProgressCallback, cancel: &AtomicBool) -> Result<EraseReport>;
     /// 软件复位（不操作 PD5）。
     fn software_reset(&mut self) -> Result<()>;
+    /// 目标串口 RTS→RESET 复位：同一条 UART 上拉高 `pulse` 后拉低（不重开串口）。
+    fn rts_reset(&mut self, pulse: Duration) -> Result<()>;
     /// 丢弃复位前的控制台内容，确保启动标记只可能来自本次启动。
     fn clear_console(&mut self);
     /// 等待启动标记。
@@ -569,6 +604,10 @@ impl LoaderSession for UartLoader<SerialLink> {
         UartLoader::software_reset(self)
     }
 
+    fn rts_reset(&mut self, pulse: Duration) -> Result<()> {
+        UartLoader::rts_reset(self, pulse)
+    }
+
     fn clear_console(&mut self) {
         // 复位前的控制台内容可能是上一轮启动的残留，不能当成本次启动证据。
         self.take_console();
@@ -604,16 +643,18 @@ impl Plan {
     fn prepare(request: &F101Request<'_>, package: &F101Package, archive: &mut SocArchive) -> Result<Self> {
         match request {
             F101Request::Run { script_overlay } => {
-                package.require_run_images().context("F101 完整刷机需要固件包内的 bootloader/app/script/res 镜像")?;
+                package
+                    .require_run_images()
+                    .with_context(|| format!("F101 完整刷机需要固件包内的 {} 镜像", run_image_list()))?;
                 let source = package.info().source_id.as_deref().unwrap_or("").trim();
-                ensure!(!source.is_empty(), "F101 固件包 info.json 缺少 source_id，无法核对启动标记 F101_BOOT source=<source_id>");
+                ensure!(!source.is_empty(), "F101 固件包 info.json 缺少 source_id，无法核对启动标记 source=<source_id>");
                 // 整包（含 bootloader）在任何硬件动作之前读完并按元数据核对 SHA-256。
                 let bootloader = package.image_bytes("bootloader", archive)?;
                 let (script, script_custom) = match script_overlay {
                     Some(bytes) => (custom_image(package, "script", bytes)?, true),
                     None => (package.image_bytes("script", archive)?, false),
                 };
-                // 顺序固定：app → script（可选自定义镜像）→ res（UART 层负责 MAINTAIN）。
+                // 顺序固定：app → script（可选自定义镜像）；旧 S3 包的 res 仍可解析但不参与 run。
                 let writes = vec![
                     PlannedWrite {
                         partition: "app".to_string(),
@@ -624,11 +665,6 @@ impl Plan {
                         partition: "script".to_string(),
                         image: script,
                         custom: script_custom,
-                    },
-                    PlannedWrite {
-                        partition: "res".to_string(),
-                        image: package.image_bytes("res", archive)?,
-                        custom: false,
                     },
                 ];
                 Ok(Self {
@@ -697,15 +733,23 @@ impl Plan {
                     verify_boot: false,
                 })
             }
-            F101Request::BootloaderOnly => Ok(Self {
-                bootloader: Some(package.image_bytes("bootloader", archive).context("F101 固件包缺少 bootloader 镜像")?),
-                writes: Vec::new(),
-                erases: Vec::new(),
-                needs_uart: false,
-                verify_boot: false,
-            }),
+            F101Request::BootloaderOnly => {
+                ensure!(!package.is_s4(), "F101S4 的 flash bootloader 暂不支持：请使用已安装的兼容 Bootloader 通过 UART 下载");
+                Ok(Self {
+                    bootloader: Some(package.image_bytes("bootloader", archive).context("F101 固件包缺少 bootloader 镜像")?),
+                    writes: Vec::new(),
+                    erases: Vec::new(),
+                    needs_uart: false,
+                    verify_boot: false,
+                })
+            }
         }
     }
+}
+
+/// 完整 run 需要的镜像角色清单（S3/S4 统一，来自 `luatos_soc`）。
+fn run_image_list() -> String {
+    F101_RUN_PARTITIONS.join("/")
 }
 
 /// 自定义镜像的前置检查：非空且不超过分区容量（其余检查在 UART 层）。
@@ -783,7 +827,8 @@ fn finish(report: F101Report, outcome: Result<()>, cleanup: Result<()>, on_progr
     }
 }
 
-/// 整包刷机：必要时 FEL 只修 Bootloader，随后 UART 写 app/script/res 并验证启动标记。
+/// 整包刷机：S3 必要时 FEL 只修 Bootloader，随后 UART 写 app/script 并验证启动标记；
+/// S4 不走 FEL，同样只写 app/script（旧 S3 包的 res 不参与 run）。
 pub fn run(package: &F101Package, archive: &mut SocArchive, options: &F101Options, on_progress: &ProgressCallback, cancel: Arc<AtomicBool>) -> Result<F101Report> {
     execute(&mut F101Hardware, F101Request::Run { script_overlay: None }, package, archive, options, on_progress, cancel)
 }
@@ -863,7 +908,8 @@ pub fn erase_partition(
     )
 }
 
-/// 只通过 USB FEL 更新 Bootloader（不碰 app/script/res，也不要求 UART 握手）。
+/// 只通过 USB FEL 更新 Bootloader（仅 F101S3，不碰 app/script/res，也不要求 UART 握手）。
+/// F101S4 没有 FEL 恢复路径，会在访问硬件前直接报错。
 pub fn bootloader_only(package: &F101Package, archive: &mut SocArchive, options: &F101Options, on_progress: &ProgressCallback, cancel: Arc<AtomicBool>) -> Result<F101Report> {
     execute(&mut F101Hardware, F101Request::BootloaderOnly, package, archive, options, on_progress, cancel)
 }
@@ -968,8 +1014,17 @@ impl Session<'_> {
         self.backend.open_loader(&self.config.port, &self.config.timing).context("打开 F101 目标串口失败")
     }
 
-    /// 让设备回到 Bootloader UART：有控制器就 EN 脉冲，没有就明确提示人工复位。
-    fn enter_uart_mode(&mut self) -> Result<()> {
+    /// 让设备回到 Bootloader UART：配置了 RTS 就在同一条 UART 上脉冲目标串口 RTS，
+    /// 否则有控制器就 EN 脉冲，都没有就明确提示人工复位。
+    ///
+    /// RTS 复位失败必须立即中止：线没接对时继续握手只会等到超时，还可能被误判成
+    /// 「没有 Bootloader」而触发 FEL。
+    fn enter_uart_mode(&mut self, loader: &mut dyn LoaderSession) -> Result<()> {
+        if let Some(pulse) = self.config.rts_reset {
+            self.emit(0.0, &format!("目标串口 RTS 复位：RTS 拉高 {} ms 触发 RESET，再拉低释放", pulse.as_millis()));
+            loader.rts_reset(pulse).context("目标串口 RTS 复位失败：已中止，不再握手也不再写入分区")?;
+            return Ok(());
+        }
         let channels = self.config.channels;
         if self.controller.is_none() {
             self.emit(0.0, PROMPT_UART_NO_CONTROLLER);
@@ -986,9 +1041,13 @@ impl Session<'_> {
     /// 在 `uart_timeout` 内反复握手；只有「没有应答」被认为是可恢复的握手失败。
     fn handshake(&mut self, loader: &mut dyn LoaderSession) -> Result<Handshake> {
         let deadline = Instant::now() + self.config.uart_timeout;
+        let rts = match self.config.rts_reset {
+            Some(pulse) => format!("RTS 仅在复位时拉高 {} ms", pulse.as_millis()),
+            None => "RTS 保持低".to_string(),
+        };
         self.emit(
             0.0,
-            &format!("在 {} 秒内持续握手（{} 8N1，DTR/RTS 低）", self.config.uart_timeout.as_secs_f32(), self.config.port),
+            &format!("在 {} 秒内持续握手（{} 8N1，DTR 低，{rts}）", self.config.uart_timeout.as_secs_f32(), self.config.port),
         );
         loop {
             check_cancel(&self.cancel)?;
@@ -1009,41 +1068,50 @@ impl Session<'_> {
     /// UART 优先：握手成功且能力足够时完全不碰 FEL；否则只通过 FEL 更新 Bootloader。
     fn connect_uart(&mut self) -> Result<()> {
         let required = self.required;
-        // 先打开串口：端口打不开只是配置错误，直接返回，连 EN 复位都不做。
-        // 打开必须先于 EN 脉冲，否则复位后到主机开始读之间的 HELLO 会漏掉。
+        // 先打开串口：端口打不开只是配置错误，直接返回，连复位都不做。
+        // 打开必须先于复位（RTS 脉冲/EN 脉冲），否则复位后到主机开始读之间的 HELLO 会漏掉。
         let mut loader = self.open_loader()?;
-        self.enter_uart_mode()?;
+        self.enter_uart_mode(&mut *loader)?;
         let reason = match self.handshake(&mut *loader)? {
             // 能力足够：直接走 UART，绝不访问 FEL。
             Handshake::Ready(info) if info.supports(required) => return self.adopt_loader(loader, info),
             Handshake::Ready(info) => {
                 let reason = format!("缺少{}", missing_text(&info, required));
-                self.emit(0.0, &format!("F101 加载器能力不足（{reason}），将通过 FEL 只更新 Bootloader"));
-                self.report.hello_before_fel = Some(HelloRecord::from_hello(info));
+                if !self.package.is_s4() {
+                    self.emit(0.0, &format!("F101 加载器能力不足（{reason}），将通过 FEL 只更新 Bootloader"));
+                    self.report.hello_before_fel = Some(HelloRecord::from_hello(info));
+                }
                 reason
             }
             Handshake::Missing(error) => {
                 let reason = format!("{error:#}");
-                self.emit(0.0, &format!("未收到 F101 串口加载器握手（{reason}），将通过 FEL 只更新 Bootloader"));
+                if !self.package.is_s4() {
+                    self.emit(0.0, &format!("未收到 F101 串口加载器握手（{reason}），将通过 FEL 只更新 Bootloader"));
+                }
                 reason
             }
         };
-        // 设备马上要复位，先放开串口；重新握手时按「先打开、再 EN」的顺序重来。
+        // 设备马上要复位，先放开串口；重新握手时按「先打开、再复位」的顺序重来。
         drop(loader);
+        // S4 没有可用的 FEL 恢复路径：握手失败/能力不足直接报错，绝不枚举 FEL 或写 SPI NOR。
+        if self.package.is_s4() {
+            self.emit(0.0, &format!("{S4_NO_FEL_RECOVERY}（{reason}）"));
+            return Err(anyhow::anyhow!("{}", S4_NO_FEL_RECOVERY).context(reason));
+        }
         self.update_bootloader_via_fel()?;
         self.reenter_loader().with_context(|| format!("FEL 更新 Bootloader 后重新握手失败（原始原因：{reason}）"))
     }
 
-    /// 重新建立 loader 会话：丢弃旧会话 → 打开新 UART → EN 复位/人工提示 → HELLO → 复核能力 → 切速。
+    /// 重新建立 loader 会话：丢弃旧会话 → 打开新 UART → RTS/EN 复位或人工提示 → HELLO → 复核能力 → 切速。
     ///
-    /// COMMITTED 只能靠真正复位解除（`RESET`、EN 脉冲/断电、或人工复位）：设备会忽略
-    /// 不同会话号的 `HELLO`，所以这一步必须带复位；只换会话号是无效的。
+    /// COMMITTED 只能靠真正复位解除（`RESET`、目标串口 RTS 脉冲、EN 脉冲/断电、或人工复位）：
+    /// 设备会忽略不同会话号的 `HELLO`，所以这一步必须带复位；只换会话号是无效的。
     /// FEL 更新 Bootloader 之后的回连也复用它。
     fn reenter_loader(&mut self) -> Result<()> {
         // 旧会话已经不可用；同一个串口也不能同时打开两次，所以先丢掉再打开。
         self.loader = None;
         let mut loader = self.open_loader()?;
-        self.enter_uart_mode()?;
+        self.enter_uart_mode(&mut *loader)?;
         self.emit(0.0, "重新握手：等待 F101 串口加载器 HELLO");
         let info = match self.handshake(&mut *loader)? {
             Handshake::Ready(info) => info,
@@ -1089,6 +1157,8 @@ impl Session<'_> {
 
     /// 通过 FEL 更新 Bootloader：只写这一个分区，写前先确认 FEL 真的枚举到。
     fn update_bootloader_via_fel(&mut self) -> Result<()> {
+        // 防御性检查：任何路径都不允许把 S4 带进 FEL。
+        ensure!(!self.package.is_s4(), "{}", S4_NO_FEL_RECOVERY);
         let image = self.bootloader_image()?;
         let selector = self.config.fel_device.clone();
         let channels = self.config.channels;
@@ -1118,7 +1188,7 @@ impl Session<'_> {
             self.emit(0.0, "FEL 设备已枚举并复查释放成功");
         }
 
-        self.emit(0.0, "FEL 在线：只更新 Bootloader（app/script/res 零写入），写完读回整包核对 SHA-256");
+        self.emit(0.0, "FEL 在线：只更新 Bootloader（其他分区零写入），写完读回整包核对 SHA-256");
         let identity = self
             .backend
             .flash_bootloader(self.package, &image, selector.as_deref(), self.on_progress, Arc::clone(&self.cancel))
@@ -1137,7 +1207,12 @@ impl Session<'_> {
         // FEL 触点会短路 NOR 片选，必须松开后才能继续用 UART/NOR。
         self.release_controller()?;
         if manual {
-            self.emit(0.0, PROMPT_FEL_MANUAL_RESET);
+            // 配置了 RTS 复位就别再要求人工复位：接下来 reenter_loader 会在同一个串口上自动脉冲 RTS。
+            if self.config.rts_reset.is_some() {
+                self.emit(0.0, "Bootloader 已通过 FEL 更新：接下来由目标串口 RTS 复位回到 Bootloader UART（无需人工复位）");
+            } else {
+                self.emit(0.0, PROMPT_FEL_MANUAL_RESET);
+            }
         }
         Ok(())
     }
@@ -1245,11 +1320,13 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// 复位并等待 `F101_BOOT source=<source_id>` 与 `F101_UART_READY`。
+    /// 复位并等待启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<source_id>` 与就绪标记
+    /// `F101_UART_READY`/`F101_CSDK_READY`（两代标记都接受）。
     ///
-    /// 优先设备 `RESET`（可选能力），否则用控制器 EN 脉冲，最后才是人工复位。
-    /// `RESET` 失败不算致命：设备在 `COMMIT` 后本来就会自动启动，标记照样是有效证据，
-    /// 但报告必须如实写成「自动启动」，不能冒充 RESET 成功。
+    /// 优先设备 `RESET`（可选能力），否则用目标串口 RTS 脉冲，再次是控制器 EN 脉冲，
+    /// 最后才是人工复位。`RESET` 失败不算致命：设备在 `COMMIT` 后本来就会自动启动，
+    /// 标记照样是有效证据，但报告必须如实写成「自动启动」，不能冒充 RESET 成功。
+    /// RTS 与控制器则是真的把设备拉了复位：失败就中止，不继续等启动标记。
     fn verify_boot(&mut self) -> Result<()> {
         let source = self
             .report
@@ -1262,7 +1339,7 @@ impl Session<'_> {
         // 先清掉复位前的控制台内容，避免把上一轮启动的标记当成本次证据。
         loader.clear_console();
         let reset = if hello.supports(CAP_DEVICE_CONTROL) {
-            self.emit(0.0, "请求设备软件复位（RESET），等待 F101_BOOT 与 F101_UART_READY");
+            self.emit(0.0, "请求设备软件复位（RESET），等待启动行与就绪标记");
             match loader.software_reset() {
                 Ok(()) => ResetSource::Device,
                 Err(error) => {
@@ -1270,6 +1347,10 @@ impl Session<'_> {
                     ResetSource::Automatic
                 }
             }
+        } else if let Some(pulse) = self.config.rts_reset {
+            self.emit(0.0, "加载器不支持 RESET：用目标串口 RTS 脉冲复位，等待启动行与就绪标记");
+            loader.rts_reset(pulse).context("目标串口 RTS 复位失败，无法继续等待启动标记")?;
+            ResetSource::Rts
         } else if self.controller.is_some() {
             self.emit(0.0, "加载器不支持 RESET：用控制器 EN 脉冲复位，等待开始标记");
             let channels = self.config.channels;
@@ -1286,10 +1367,11 @@ impl Session<'_> {
         self.emit(
             100.0,
             &format!(
-                "启动证据：F101_BOOT source={} 且 F101_UART_READY（复位来源 {}）",
+                "启动证据：source={} + 就绪标记（F101_CSDK_BOOT/READY 或旧 F101_BOOT/UART_READY；复位来源 {}）",
                 markers.boot_source,
                 match reset {
                     ResetSource::Device => "设备 RESET",
+                    ResetSource::Rts => "目标串口 RTS",
                     ResetSource::Controller => "控制器 EN",
                     ResetSource::Manual => "人工复位",
                     ResetSource::Automatic => "COMMIT 后自动启动（RESET 未成功）",
@@ -1377,13 +1459,33 @@ mod tests {
     const FLASH_SIZE: u64 = 0x100_0000;
     const APP_LIMIT: u32 = 0x38_0000;
     const SOURCE_ID: &str = "f101-workflow-test";
-    /// 完整能力：分区写 + res 维护写 + 设备 RESET。
+    /// 完整能力：分区写 + res 维护写 + 设备 RESET（维护写只供显式 res 写入，不参与 run）。
     const FULL_CAPABILITIES: u32 = CAP_PARTITION | CAP_MAINTENANCE | CAP_DEVICE_CONTROL;
-    /// 没有 RESET 能力（验证控制器/人工复位分支）。
-    const NO_RESET_CAPABILITIES: u32 = CAP_PARTITION | CAP_MAINTENANCE;
+    /// 完整 run 的最低能力：只要有分区读写（不需要 res 维护写）。
+    const NO_RESET_CAPABILITIES: u32 = CAP_PARTITION;
 
     fn sha256_hex(data: &[u8]) -> String {
         format!("{:x}", Sha256::digest(data))
+    }
+
+    /// 能通过 `egon_image_valid` 的 8192 字节 eGON 镜像（`jal x0, 0x40`）。
+    fn egon_bootloader() -> Vec<u8> {
+        const SIZE: usize = 8192;
+        let mut image = vec![0u8; SIZE];
+        // JAL x0, 0x40：opcode 0x6F + 分散存储的立即数。
+        let offset = 0x40u32;
+        let instruction = 0x6f | (((offset >> 12) & 0xff) << 12) | (((offset >> 11) & 1) << 20) | (((offset >> 1) & 0x3ff) << 21) | (((offset >> 20) & 1) << 31);
+        image[..4].copy_from_slice(&instruction.to_le_bytes());
+        image[4..12].copy_from_slice(b"eGON.BT0");
+        image[16..20].copy_from_slice(&(SIZE as u32).to_le_bytes());
+        // 校验和：第 3 个字按固定种子计入。
+        let mut sum = 0u32;
+        for (index, chunk) in image.as_chunks::<4>().0.iter().enumerate() {
+            let word = if index == 3 { 0x5f0a_6c39 } else { u32::from_le_bytes(*chunk) };
+            sum = sum.wrapping_add(word);
+        }
+        image[12..16].copy_from_slice(&sum.to_le_bytes());
+        image
     }
 
     /// 最小 ZIP .soc：info.json + 需要的角色镜像。
@@ -1392,7 +1494,6 @@ mod tests {
         package: F101Package,
         app: Vec<u8>,
         script: Vec<u8>,
-        res: Vec<u8>,
         bootloader: Vec<u8>,
     }
 
@@ -1401,12 +1502,19 @@ mod tests {
             Self::with_images(&["bootloader", "app", "script", "res"])
         }
 
-        fn with_images(names: &[&str]) -> Self {
-            Self::build(names, Some(SOURCE_ID))
+        /// F101S4 测试夹具：只替换 S4 必需的差异——format/chip 换成 S4 值、res 分区改名 reserved，
+        /// 镜像只生成 bootloader/app/script。kv/littlefs 等偏移沿用 S3 测试布局，本用例不使用。
+        fn s4() -> Self {
+            Self::build(&["bootloader", "app", "script"], Some(SOURCE_ID), "f101s4")
         }
 
-        fn build(names: &[&str], source_id: Option<&str>) -> Self {
-            let bootloader = b"bootloader-image-for-f101-workflow".to_vec();
+        fn with_images(names: &[&str]) -> Self {
+            Self::build(names, Some(SOURCE_ID), "f101s3")
+        }
+
+        fn build(names: &[&str], source_id: Option<&str>, chip_type: &str) -> Self {
+            let s4 = chip_type.eq_ignore_ascii_case("f101s4");
+            let bootloader = egon_bootloader();
             let app = vec![0x11u8; 8192];
             let script = b"script-image-for-f101-workflow".to_vec();
             let res = b"res-image-for-f101-workflow".to_vec();
@@ -1418,6 +1526,8 @@ mod tests {
             ];
             let mut partitions = serde_json::Map::new();
             for (name, offset, size) in TEST_PARTITIONS {
+                // S4 没有 res 分区：同一段几何改名为 reserved。
+                let name = if s4 && name == "res" { "reserved" } else { name };
                 partitions.insert(name.to_string(), serde_json::json!({"offset": offset, "size": size}));
             }
             let images: Vec<serde_json::Value> = files
@@ -1436,9 +1546,9 @@ mod tests {
                 })
                 .collect();
             let metadata = serde_json::json!({
-                "format": "f101s3-partitioned-soc-v1",
+                "format": if s4 { "f101s4-partitioned-soc-v1" } else { "f101s3-partitioned-soc-v1" },
                 "firmware_type": 101,
-                "chip": {"type": "f101s3"},
+                "chip": {"type": chip_type},
                 "source_id": source_id,
                 "flash_size": FLASH_SIZE,
                 "partitions": partitions,
@@ -1464,7 +1574,6 @@ mod tests {
                 package,
                 app,
                 script,
-                res,
                 bootloader,
             }
         }
@@ -1492,6 +1601,8 @@ mod tests {
         cancel_on_failure: bool,
         /// 设备 `RESET` 命令失败（验证「自动启动」兜底）。
         fail_reset: bool,
+        /// RTS→RESET 线路没接好：pulse 直接失败。
+        fail_rts: bool,
     }
 
     impl LoaderScript {
@@ -1501,6 +1612,7 @@ mod tests {
                 fail_partition: None,
                 cancel_on_failure: false,
                 fail_reset: false,
+                fail_rts: false,
             }
         }
 
@@ -1510,6 +1622,7 @@ mod tests {
                 fail_partition: None,
                 cancel_on_failure: false,
                 fail_reset: false,
+                fail_rts: false,
             }
         }
 
@@ -1519,6 +1632,7 @@ mod tests {
                 fail_partition: None,
                 cancel_on_failure: false,
                 fail_reset: false,
+                fail_rts: false,
             }
         }
 
@@ -1535,6 +1649,11 @@ mod tests {
 
         fn reset_fails(mut self) -> Self {
             self.fail_reset = true;
+            self
+        }
+
+        fn rts_fails(mut self) -> Self {
+            self.fail_rts = true;
             self
         }
     }
@@ -1570,6 +1689,7 @@ mod tests {
     #[derive(Default)]
     struct Log {
         loader_opens: usize,
+        controller_opens: usize,
         hello_calls: usize,
         bauds: Vec<u32>,
         writes: Vec<RecordedWrite>,
@@ -1595,7 +1715,11 @@ mod tests {
         has_controller: bool,
         /// 控制器 EN 通道：`ctl:<EN>:on` 等于断电重启，会清掉 COMMITTED。
         en_channel: u8,
-        /// 关键动作顺序：`open@N` / `hello@N` / `ctl:3:on` / `write:app@N` / `reset@N` / `boot@N`。
+        /// 目标串口 RTS 复位模式：人工复位没人能观察，`open_loader` 不得代替它清 COMMITTED。
+        rts_mode: bool,
+        /// RTS 复位脉冲的脉宽（与设备 `RESET` 的 `resets` 分开计数）。
+        rts_pulses: Vec<Duration>,
+        /// 关键动作顺序：`open@N` / `hello@N` / `ctl:3:on` / `rts@N` / `write:app@N` / `reset@N` / `boot@N`。
         events: Vec<String>,
         cancel: Arc<AtomicBool>,
     }
@@ -1646,8 +1770,10 @@ mod tests {
                 let session_id = log.next_session;
                 // 真机 `main.c`：换会话号只让旧会话失效（旧会话的帧被忽略），`HELLO` 不清 `phase`。
                 log.session = session_id;
-                if !log.has_controller {
-                    // 手动模式没有控制器，人工复位这个物理动作没人能观察：按提示当作已复位。
+                // 手动模式没有控制器，人工复位这个物理动作没人能观察：按提示当作已复位。
+                // 但配置了 RTS 复位时物理复位是可观察的（`rts@N`），必须由 `rts_reset` 自己清 COMMITTED，
+                // 否则这条测试就证明不了「第二分区真的靠 RTS 解除了 COMMITTED」。
+                if !log.has_controller && !log.rts_mode {
                     log.committed = false;
                     log.events.push(format!("manual-reset@{session_id}"));
                 }
@@ -1662,7 +1788,11 @@ mod tests {
         }
 
         fn open_controller(&mut self, _port: &str) -> Result<Box<dyn ResetControl>> {
-            self.log.borrow_mut().has_controller = true;
+            {
+                let mut log = self.log.borrow_mut();
+                log.controller_opens += 1;
+                log.has_controller = true;
+            }
             Ok(Box::new(Controller::with_timing(
                 SharedController {
                     log: Rc::clone(&self.log),
@@ -1830,6 +1960,21 @@ mod tests {
             Ok(())
         }
 
+        /// RTS→RESET 是同一条 UART 上的物理复位：会话不变，COMMITTED 被清掉。
+        ///
+        /// 尝试本身也要留痕（`rts@N`），失败时只记尝试、不清 COMMITTED，才能证明失败确实中止了流程。
+        fn rts_reset(&mut self, pulse: Duration) -> Result<()> {
+            self.check_session()?;
+            self.note(format!("rts@{}", self.session_id));
+            if self.script.fail_rts {
+                bail!("模拟：RTS→RESET 没有接到复位线");
+            }
+            let mut log = self.log.borrow_mut();
+            log.rts_pulses.push(pulse);
+            log.committed = false;
+            Ok(())
+        }
+
         fn clear_console(&mut self) {}
 
         fn wait_for_boot(&mut self, expected_source: &str, _timeout: Duration, _cancel: &AtomicBool) -> Result<BootMarkers> {
@@ -1911,6 +2056,7 @@ mod tests {
             port: "COM36".to_string(),
             baud: DEFAULT_BAUD,
             control_port: control.map(str::to_string),
+            rts_reset: None,
             en_channel: 3,
             fel_channel: 4,
             fel_device: None,
@@ -1925,6 +2071,23 @@ mod tests {
                 poll: Duration::from_millis(1),
             },
         }
+    }
+
+    /// 报告 JSON 的 `rts_reset_ms` 如实反映配置：100 ms 输出 100，未启用 RTS 输出 null。
+    #[test]
+    fn report_json_rts_reset_ms_is_100_or_null() {
+        let config = options(None).validate().expect("合法选项");
+        let without_rts = serde_json::to_value(F101Report::new("run", &config, None)).expect("报告可序列化");
+        assert!(without_rts["rts_reset_ms"].is_null(), "未配置 RTS 时 JSON 必须是 null: {without_rts}");
+
+        let config = F101Options {
+            rts_reset: Some(Duration::from_millis(100)),
+            ..options(None)
+        }
+        .validate()
+        .expect("RTS 选项合法");
+        let with_rts = serde_json::to_value(F101Report::new("run", &config, None)).expect("报告可序列化");
+        assert_eq!(with_rts["rts_reset_ms"], serde_json::json!(100), "RTS 报告必须带实际脉宽: {with_rts}");
     }
 
     fn progress_log() -> (ProgressCallback, Arc<Mutex<Vec<FlashProgress>>>) {
@@ -1966,6 +2129,11 @@ mod tests {
         events.iter().filter(|event| *event == "ctl:3:on").count()
     }
 
+    /// 事件首次出现的位置。
+    fn event_position(events: &[String], needle: &str) -> usize {
+        events.iter().position(|event| event == needle).unwrap_or_else(|| panic!("缺少事件 {needle}：{events:?}"))
+    }
+
     // ─── 能力足够：零 FEL ───
 
     #[test]
@@ -1987,25 +2155,27 @@ mod tests {
         .expect("run 成功");
 
         assert!(!report.bootloader_updated, "能力足够时不得更新 Bootloader");
+        assert_eq!(report.rts_reset_ms, None, "未配置 RTS 时报告不得虚构脉宽");
+        let json = serde_json::to_value(&report).expect("报告可序列化");
+        assert!(json["rts_reset_ms"].is_null(), "无 RTS 的 JSON 报告必须为 null: {json}");
         assert!(report.fel.is_none());
         assert!(!report.bootloader_readback_verified);
         let state = backend.log.borrow();
         assert_eq!(state.fel_probes, 0, "能力足够时不得访问 FEL");
         assert!(state.bootloader_flashes.is_empty());
-        assert_eq!(partitions(&state), vec!["app", "script", "res"], "写入顺序固定");
+        assert_eq!(partitions(&state), vec!["app", "script"], "run 只写 app/script，旧包 res 不参与");
         assert!(state.writes.iter().all(|write| !write.custom));
         assert_eq!(state.writes[0].bytes, fixture.app.len());
         assert_eq!(state.writes[1].bytes, fixture.script.len());
-        assert_eq!(state.writes[2].bytes, fixture.res.len());
         // 每个分区 COMMIT 后设备进入 COMMITTED，必须换会话重新握手（含重新切速）。
-        assert_eq!(state.loader_opens, 3, "app/script/res 各自一个会话");
-        assert_eq!(state.bauds, vec![DEFAULT_BAUD; 3]);
+        assert_eq!(state.loader_opens, 2, "app/script 各自一个会话");
+        assert_eq!(state.bauds, vec![DEFAULT_BAUD; 2]);
 
         // 控制器：每个会话一次「释放 FEL + EN 脉冲」，清理只发 OFF。
         let frames = backend.frames();
         let entry = [(4, OP_OFF), (3, OP_ON), (3, OP_OFF)];
-        assert_eq!(&frames[..9], entry.repeat(3).as_slice(), "每个会话都要重新 EN 复位：{frames:?}");
-        assert!(frames[9..].iter().all(|(_, op)| *op == OP_OFF), "清理只发 OFF：{frames:?}");
+        assert_eq!(&frames[..6], entry.repeat(2).as_slice(), "每个会话都要重新 EN 复位：{frames:?}");
+        assert!(frames[6..].iter().all(|(_, op)| *op == OP_OFF), "清理只发 OFF：{frames:?}");
 
         let boot = report.boot.expect("run 必须有启动证据");
         assert_eq!(boot.source_id, SOURCE_ID);
@@ -2017,7 +2187,7 @@ mod tests {
         assert!(report.hello_before_fel.is_none());
     }
 
-    /// 每个分区 COMMIT 后重新握手：app 后、script 后各一次；写 res 之后不再重连，
+    /// 每个分区 COMMIT 后重新握手：app 后一次；script 是最后会话，写完后不再重连，
     /// 启动验证留在最后一次 COMMIT 的会话上。
     #[test]
     fn run_reconnects_after_each_commit_and_boots_on_the_last_session() {
@@ -2038,18 +2208,17 @@ mod tests {
         .expect("run 成功");
 
         let state = backend.log.borrow();
-        assert_eq!(state.loader_opens, 3, "app/script/res 各一个会话：{:?}", state.events);
+        assert_eq!(state.loader_opens, 2, "app/script 各一个会话：{:?}", state.events);
         assert_session_order(&state.events, 1, "app");
         assert_session_order(&state.events, 2, "script");
-        assert_session_order(&state.events, 3, "res");
-        assert!(!state.events.iter().any(|event| event == "open@4"), "res 之后不得再重连：{:?}", state.events);
-        assert_eq!(en_pulses(&state.events), 3, "只有三个入口各一次 EN 脉冲（启动复位走设备 RESET）");
-        assert!(state.events.iter().any(|event| event == "reset@3"), "RESET 必须在最后一个会话上：{:?}", state.events);
-        assert!(state.events.iter().any(|event| event == "boot@3"), "启动标记必须在最后一个会话上：{:?}", state.events);
+        assert!(!state.events.iter().any(|event| event == "open@3"), "script 之后不得再重连：{:?}", state.events);
+        assert_eq!(en_pulses(&state.events), 2, "两个入口各一次 EN 脉冲（启动复位走设备 RESET）");
+        assert!(state.events.iter().any(|event| event == "reset@2"), "RESET 必须在最后一个会话上：{:?}", state.events);
+        assert!(state.events.iter().any(|event| event == "boot@2"), "启动标记必须在最后一个会话上：{:?}", state.events);
         let position = |needle: &str| state.events.iter().position(|event| event == needle).unwrap_or_else(|| panic!("缺少 {needle}"));
         assert!(
-            position("write:res@3") < position("reset@3") && position("reset@3") < position("boot@3"),
-            "res 写完之后才复位，再等启动标记：{:?}",
+            position("write:script@2") < position("reset@2") && position("reset@2") < position("boot@2"),
+            "script 写完之后才复位，再等启动标记：{:?}",
             state.events
         );
         assert_eq!(state.resets, 1);
@@ -2080,14 +2249,14 @@ mod tests {
         assert!(text.contains("重新握手"), "{text}");
         assert!(text.contains("app"), "错误里要点明失败发生在 app 之后：{text}");
         let state = backend.log.borrow();
-        assert_eq!(partitions(&state), vec!["app"], "script/res 零写入");
+        assert_eq!(partitions(&state), vec!["app"], "script 零写入");
         assert_eq!(state.loader_opens, 2);
         assert_eq!(state.bootloader_flashes.len(), 0, "不得因重连失败去动 Bootloader");
         assert!(state.boot_waits.is_empty(), "没有启动验证");
     }
 
     /// 假加载器的 COMMITTED 约束就是真机行为：同一会话连续写两个分区必须失败。
-    /// （旧实现「一个 loader 会话连写 app/script/res」会在这里先红。）
+    /// （旧实现「一个 loader 会话连写 app/script」会在这里先红。）
     #[test]
     fn fake_loader_rejects_second_write_in_committed_phase() {
         let fixture = Fixture::new();
@@ -2140,11 +2309,11 @@ mod tests {
 
         let state = backend.log.borrow();
         assert_eq!(state.bootloader_flashes, vec![fixture.bootloader.clone()], "FEL 只写 Bootloader 且字节一致");
-        assert_eq!(partitions(&state), vec!["app", "script", "res"]);
-        assert_eq!(state.loader_opens, 4, "FEL 之后重新打开串口握手，之后每个 COMMIT 再重连一次");
+        assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert_eq!(state.loader_opens, 3, "FEL 之后重新打开串口握手，app COMMIT 后再重连一次");
         assert_session_order(&state.events, 2, "app");
         assert_session_order(&state.events, 3, "script");
-        assert_session_order(&state.events, 4, "res");
+        assert!(!state.events.iter().any(|event| event == "open@4"), "script 之后不得再重连：{:?}", state.events);
         assert!(state.events.iter().any(|event| event == "fel-flash"));
         let fel_flash = state.events.iter().position(|event| event == "fel-flash").expect("FEL 烧录");
         let reconnect = state.events.iter().position(|event| event == "open@2").expect("FEL 之后重连");
@@ -2158,7 +2327,7 @@ mod tests {
         assert!(last > 5, "FEL 之后必须再 EN 复位回 UART：{frames:?}");
     }
 
-    /// run 的 script 分区可以换成调用方提供的自定义完整镜像，其余分区仍用包内镜像。
+    /// run 的 script 分区可以换成调用方提供的自定义完整镜像，app 仍用包内镜像。
     #[test]
     fn run_with_custom_script_overlay_writes_it_and_reports() {
         let fixture = Fixture::new();
@@ -2178,10 +2347,10 @@ mod tests {
         )
         .expect("带自定义 script 的 run");
         let state = backend.log.borrow();
-        assert_eq!(partitions(&state), vec!["app", "script", "res"], "顺序不变");
+        assert_eq!(partitions(&state), vec!["app", "script"], "顺序不变");
         assert_eq!(state.writes[1].bytes, overlay.len());
         assert!(state.writes[1].custom);
-        assert!(!state.writes[0].custom && !state.writes[2].custom, "app/res 仍用包内镜像");
+        assert!(!state.writes[0].custom, "app 仍用包内镜像");
         assert!(report.writes[1].custom);
         assert_eq!(state.bootloader_flashes.len(), 0, "能力足够时不碰 FEL");
     }
@@ -2211,8 +2380,224 @@ mod tests {
         assert_eq!(report.hello.expect("FEL 之后重新握手").capabilities, FULL_CAPABILITIES);
         let state = backend.log.borrow();
         assert_eq!(state.bootloader_flashes.len(), 1);
-        assert_eq!(partitions(&state), vec!["app", "script", "res"]);
-        assert_eq!(state.loader_opens, 4, "低能力会话 + FEL 后重连 + 两次 COMMIT 后重连");
+        assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert_eq!(state.loader_opens, 3, "低能力会话 + FEL 后重连 + 一次 COMMIT 后重连");
+    }
+
+    /// S3/S4 完整 run 一致：只有分区读写也能成功，旧包的 res 不写，且完全不碰 FEL。
+    /// 若 S3 Run 又要求 res 维护写，这条测试会立刻失败。
+    #[test]
+    fn s3_run_with_only_partition_capability_ignores_res_and_fel() {
+        let fixture = Fixture::new();
+        assert!(fixture.package.image("res").is_some(), "夹具保留旧 S3 包的 res 镜像");
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("S3 完整 run 只需分区读写");
+
+        let written: Vec<&str> = report.writes.iter().map(|write| write.partition.as_str()).collect();
+        assert_eq!(written, vec!["app", "script"], "res 不参与 run");
+        assert!(!report.bootloader_updated, "能力足够时不得经 FEL 更新 Bootloader");
+        assert!(report.hello_before_fel.is_none());
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert_eq!(state.loader_opens, 2, "app/script 各一个会话");
+        assert_eq!(state.fel_probes, 0, "能力足够时不得访问 FEL");
+        assert!(state.bootloader_flashes.is_empty());
+    }
+
+    /// 完整 run 只要分区读写；显式写 res 的维护写要求保留。
+    #[test]
+    fn run_requires_partition_only_but_explicit_res_still_needs_maintenance() {
+        assert_eq!(F101Request::Run { script_overlay: None }.required_capabilities(), CAP_PARTITION);
+        assert_eq!(
+            F101Request::WritePartition { partition: "res", image: None }.required_capabilities(),
+            CAP_PARTITION | CAP_MAINTENANCE
+        );
+    }
+
+    // ─── F101S4：只写 app/script，禁止 FEL ───
+
+    /// S4 完整 run 只写 app → script，只要求分区读写（不需要 res 维护写）。
+    #[test]
+    fn s4_run_writes_app_and_script_without_maintenance_capability() {
+        let fixture = Fixture::s4();
+        assert!(fixture.package.is_s4(), "夹具必须是 S4 包");
+        assert!(
+            fixture.package.partition("res").is_none() && fixture.package.partition("reserved").is_some(),
+            "S4 用 reserved 取代 res，几何保持 7 分区"
+        );
+        assert_eq!(fixture.package.partitions().len(), 7);
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("S4 完整 run 只需分区读写能力");
+
+        let written: Vec<&str> = report.writes.iter().map(|write| write.partition.as_str()).collect();
+        assert_eq!(written, vec!["app", "script"], "S4 只写 app/script，不虚构 res");
+        assert!(report.fel.is_none(), "S4 能力足够时不得访问 FEL");
+        assert!(!report.bootloader_updated && !report.bootloader_readback_verified, "S4 不得虚构 Bootloader 更新");
+        let boot = report.boot.expect("S4 run 仍然等待启动标记");
+        assert_eq!(boot.source_id, SOURCE_ID);
+
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert_eq!(state.loader_opens, 2, "app/script 各一个会话");
+        assert_eq!(state.fel_probes, 0);
+        assert!(state.bootloader_flashes.is_empty());
+        assert_eq!(state.bauds, vec![DEFAULT_BAUD; 2]);
+    }
+
+    /// S4 握手失败必须直接报错：不得枚举 FEL、不得写 SPI NOR。
+    #[test]
+    fn s4_missing_uart_never_falls_back_to_fel() {
+        let fixture = Fixture::s4();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::missing()]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("S4 握手失败必须直接报错");
+
+        let text = format!("{error:#}");
+        assert!(text.contains("F101S4"), "错误必须点明型号：{text}");
+        assert!(text.contains("未应答 HELLO"), "错误要保留原始握手原因：{text}");
+        let state = backend.log.borrow();
+        assert_eq!(state.loader_opens, 1, "只尝试一次 UART 握手");
+        assert_eq!(state.fel_probes, 0, "S4 不得枚举 FEL");
+        assert!(state.bootloader_flashes.is_empty(), "S4 不得写 SPI NOR");
+        assert!(state.writes.is_empty());
+    }
+
+    /// S4 的 flash bootloader（BootloaderOnly）必须在任何控制器/UART/FEL 访问前被拒绝。
+    #[test]
+    fn s4_bootloader_only_is_rejected_before_hardware() {
+        let fixture = Fixture::s4();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::BootloaderOnly,
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("S4 不支持通过 FEL 刷 Bootloader");
+
+        let text = format!("{error:#}");
+        assert!(text.contains("F101S4"), "{text}");
+        assert!(text.contains("暂不支持"), "{text}");
+        let state = backend.log.borrow();
+        assert!(state.events.is_empty(), "硬件前拒绝，不得有任何后端动作：{:?}", state.events);
+        assert_eq!(state.controller_opens, 0, "硬件前拒绝：不得打开控制器");
+        assert_eq!(state.loader_opens, 0);
+        assert_eq!(state.fel_probes, 0);
+        assert!(state.controller_frames.is_empty());
+        assert!(state.bootloader_flashes.is_empty());
+    }
+
+    /// 低层 `crate::f101::flash_bootloader` 也不能绕过 workflow：S4 必须在取消检查/FEL 等待前拒绝。
+    #[test]
+    fn s4_low_level_flash_bootloader_is_rejected_before_fel() {
+        let fixture = Fixture::s4();
+        let (progress, _log) = progress_log();
+        // 已置位的取消标志：旧实现先构建计划，再在 check_cancel 处报“用户取消”。
+        let error =
+            crate::f101::flash_bootloader(&fixture.package, &fixture.bootloader, None, &progress, Arc::new(AtomicBool::new(true))).expect_err("S4 不允许通过 FEL 刷 Bootloader");
+        let text = format!("{error:#}");
+        assert!(text.contains("F101S4"), "必须直接点明 S4 不支持：{text}");
+        assert!(!text.contains("用户取消"), "拒绝必须早于取消检查与 FEL 等待：{text}");
+    }
+
+    /// S4 握手成功但缺少分区读写能力时同样不走 FEL：直接报错并保留能力诊断。
+    #[test]
+    fn s4_missing_partition_capability_never_falls_back_to_fel() {
+        let fixture = Fixture::s4();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_MAINTENANCE)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("能力不足的 S4 必须直接报错");
+
+        let text = format!("{error:#}");
+        assert!(text.contains("F101S4"), "{text}");
+        assert!(text.contains("分区读写"), "错误要保留能力诊断：{text}");
+        let state = backend.log.borrow();
+        assert_eq!(state.loader_opens, 1);
+        assert_eq!(state.fel_probes, 0, "能力不足时不得枚举 FEL");
+        assert!(state.bootloader_flashes.is_empty());
+        assert!(state.writes.is_empty());
+    }
+
+    /// S4 计划在硬件前读取并校验包内 Bootloader；缺镜像时报统一的 bootloader/app/script 清单且不碰硬件。
+    #[test]
+    fn s4_run_requires_bootloader_image_before_hardware() {
+        let fixture = Fixture::build(&["app", "script"], Some(SOURCE_ID), "f101s4");
+        assert!(fixture.package.is_s4());
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("缺 bootloader 镜像必须在硬件前报错");
+
+        let text = format!("{error:#}");
+        assert!(text.contains("bootloader/app/script"), "S4 的镜像清单不含 res：{text}");
+        assert!(!text.contains("bootloader/app/script/res"), "{text}");
+        let state = backend.log.borrow();
+        assert_eq!(state.controller_opens, 0, "硬件前失败：不得打开控制器");
+        assert_eq!(state.loader_opens, 0);
+        assert_eq!(state.fel_probes, 0);
+        assert!(state.controller_frames.is_empty());
     }
 
     /// FEL 失败时其他分区必须零写入。
@@ -2289,7 +2674,7 @@ mod tests {
         assert!(text.contains("script"), "{text}");
         assert!(text.contains("不再写入"), "{text}");
         let state = backend.log.borrow();
-        assert_eq!(partitions(&state), vec!["app"], "script 失败后不得继续写 res");
+        assert_eq!(partitions(&state), vec!["app"], "script 失败后不得继续写");
         assert_eq!(state.loader_opens, 2, "app 之后重连一次，script 失败即停止");
     }
 
@@ -2347,7 +2732,7 @@ mod tests {
         }
         assert_eq!(report.fel.expect("人工进入 FEL").entered_by, "manual");
         assert!(backend.log.borrow().controller_frames.is_empty(), "没有控制器就不得发控制器帧");
-        assert_eq!(partitions(&backend.log.borrow()), vec!["app", "script", "res"]);
+        assert_eq!(partitions(&backend.log.borrow()), vec!["app", "script"]);
     }
 
     /// 人工进入 FEL 超时：错误里要点明 1F3A:EFE8 和 PD5 不参与。
@@ -2399,7 +2784,7 @@ mod tests {
         .expect("控制器复位");
         assert_eq!(report.boot.unwrap().reset, ResetSource::Controller);
         let on_pulses = backend.frames().iter().filter(|(channel, op)| *channel == 3 && *op == OP_ON).count();
-        assert_eq!(on_pulses, 4, "每个新会话一次（3）+ 启动复位一次");
+        assert_eq!(on_pulses, 3, "每个新会话一次（2）+ 启动复位一次");
         assert_eq!(backend.log.borrow().resets, 0, "不得发设备 RESET");
     }
 
@@ -2424,6 +2809,229 @@ mod tests {
         assert_eq!(report.boot.unwrap().reset, ResetSource::Manual);
         assert!(messages(&log).iter().any(|message| message == PROMPT_BOOT_MANUAL_RESET));
         assert_eq!(backend.log.borrow().boot_waits, vec![SOURCE_ID.to_string()]);
+    }
+
+    /// 配置 RTS 复位后，每个入口都先 pulse RTS 再握手；最后一次 COMMIT 之后的启动复位
+    /// 也在同一个 loader 上走 RTS，报告必须写成 RTS 而不是控制器/人工。
+    #[test]
+    fn rts_reset_precedes_every_hello_and_reports_final_rts() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        // 加载器没有设备 RESET 能力：不配置 RTS 时只能靠控制器或人工。
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(NO_RESET_CAPABILITIES)]);
+        backend.log.borrow_mut().rts_mode = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let pulse = Duration::from_millis(100);
+        let options = F101Options {
+            rts_reset: Some(pulse),
+            ..options(None)
+        };
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("RTS 复位可以完成 run");
+
+        assert_eq!(report.rts_reset_ms, Some(100), "报告要带实际 RTS 脉宽");
+        let json = serde_json::to_value(&report).expect("报告可序列化");
+        assert_eq!(json["rts_reset_ms"], serde_json::json!(100), "RTS 报告 JSON 必须带 100 ms: {json}");
+        let boot = report.boot.expect("run 必须有启动证据");
+        assert_eq!(boot.reset, ResetSource::Rts, "RTS 复位成功就要如实报告");
+        assert_eq!(boot.boot_source, SOURCE_ID);
+        assert!(boot.ready);
+
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app", "script"], "run 只写 app/script");
+        assert_eq!(state.loader_opens, 2, "app/script 各一个会话");
+        assert_eq!(state.resets, 0, "没有设备 RESET 能力，不得伪称 RESET");
+        assert_eq!(state.rts_pulses, vec![pulse; 3], "两个入口 + 最终启动各 pulse 一次：{:?}", state.events);
+        assert!(
+            !state.events.iter().any(|event| event.starts_with("manual-reset@")),
+            "RTS 模式不得伪造人工复位：{:?}",
+            state.events
+        );
+        for session in 1..=2u64 {
+            let open = event_position(&state.events, &format!("open@{session}"));
+            let rts = event_position(&state.events, &format!("rts@{session}"));
+            let hello = event_position(&state.events, &format!("hello@{session}"));
+            assert!(open < rts, "会话 {session}：先打开串口再 pulse RTS：{:?}", state.events);
+            assert!(rts < hello, "会话 {session}：RTS 拉低之后才握手：{:?}", state.events);
+        }
+        let last_rts = state.events.iter().rposition(|event| event == "rts@2").expect("最终启动复位");
+        assert!(
+            last_rts > event_position(&state.events, "write:script@2"),
+            "最后一个分区写完之后才做启动复位：{:?}",
+            state.events
+        );
+        assert!(last_rts < event_position(&state.events, "boot@2"), "启动复位之后才等启动标记：{:?}", state.events);
+    }
+
+    /// RTS 复位失败必须当场中止：不握手、不写分区，也不去动 FEL。
+    #[test]
+    fn rts_reset_failure_aborts_before_hello_and_writes() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(NO_RESET_CAPABILITIES).rts_fails()]);
+        backend.log.borrow_mut().rts_mode = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let options = F101Options {
+            rts_reset: Some(Duration::from_millis(100)),
+            ..options(None)
+        };
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("RTS 复位失败必须中止");
+        let text = format!("{error:#}");
+        assert!(text.contains("RTS"), "错误要点明 RTS 复位失败：{text}");
+
+        let state = backend.log.borrow();
+        assert_eq!(state.hello_calls, 0, "RTS 失败后不得继续握手：{:?}", state.events);
+        assert!(state.writes.is_empty(), "RTS 失败后不得写任何分区");
+        assert!(state.boot_waits.is_empty(), "没有握手就不可能有启动验证");
+        assert_eq!(state.fel_probes, 0, "RTS 失败不得触发 FEL");
+        assert_eq!(state.loader_opens, 1, "只打开一次串口就停下");
+    }
+
+    /// S4 的两个 loader 入口同样先 RTS 复位再握手，仍然只写 app/script、不碰 FEL。
+    #[test]
+    fn s4_rts_reset_precedes_both_loader_hellos() {
+        let fixture = Fixture::s4();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
+        backend.log.borrow_mut().rts_mode = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let pulse = Duration::from_millis(80);
+        let options = F101Options {
+            rts_reset: Some(pulse),
+            ..options(None)
+        };
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("S4 可以用 RTS 复位完成 run");
+        assert_eq!(report.rts_reset_ms, Some(80), "S4 报告也要带实际 RTS 脉宽");
+        assert_eq!(report.boot.expect("S4 run 仍然等待启动标记").reset, ResetSource::Rts);
+
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app", "script"], "S4 只写 app/script");
+        assert_eq!(state.loader_opens, 2, "app/script 各一个会话");
+        assert_eq!(state.fel_probes, 0, "S4 不得访问 FEL");
+        assert!(state.bootloader_flashes.is_empty(), "S4 不得写 SPI NOR");
+        assert_eq!(state.rts_pulses, vec![pulse; 3], "两个入口 + 最终启动：{:?}", state.events);
+        for session in 1..=2u64 {
+            let rts = event_position(&state.events, &format!("rts@{session}"));
+            let hello = event_position(&state.events, &format!("hello@{session}"));
+            assert!(rts < hello, "会话 {session}：RTS 拉低之后才握手：{:?}", state.events);
+        }
+    }
+
+    /// RTS 模式下 COMMITTED 只能由 RTS 复位清除：第二会话 RTS 失败必须立刻停下，
+    /// 不能写成 script 或靠换会话号蒙混过关。
+    #[test]
+    fn second_session_rts_failure_stops_before_script() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        // 第一会话正常写 app；第二会话的 RTS→RESET 没接好。
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(NO_RESET_CAPABILITIES), LoaderScript::uart(NO_RESET_CAPABILITIES).rts_fails()]);
+        backend.log.borrow_mut().rts_mode = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let options = F101Options {
+            rts_reset: Some(Duration::from_millis(100)),
+            ..options(None)
+        };
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("第二会话 RTS 失败必须中止");
+        let text = format!("{error:#}");
+        assert!(text.contains("RTS"), "错误要点明 RTS 复位失败：{text}");
+        assert!(text.contains("app"), "错误里要点明失败发生在 app 之后：{text}");
+
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app"], "script 零写入");
+        assert_eq!(state.hello_calls, 1, "第二会话没有握手：{:?}", state.events);
+        assert!(state.events.iter().any(|event| event == "rts@2"), "第二会话确实尝试过 RTS：{:?}", state.events);
+        assert!(!state.events.iter().any(|event| event == "hello@2"), "RTS 失败后不得握手：{:?}", state.events);
+        assert_eq!(state.fel_probes, 0, "RTS 失败不得走 FEL");
+        assert!(state.bootloader_flashes.is_empty());
+        assert!(state.boot_waits.is_empty(), "没有走到启动验证");
+    }
+
+    /// 经 FEL 修 Bootloader 之后，配置 RTS 时不应再要求人工复位：回连会自动 RTS。
+    #[test]
+    fn fel_recovery_with_rts_reset_does_not_ask_for_manual_reset() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        // 首个会话缺分区读写 → 走 FEL；之后满能力。
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_DEVICE_CONTROL), LoaderScript::uart(FULL_CAPABILITIES)]);
+        backend.log.borrow_mut().rts_mode = true;
+        // FEL 探测默认在线（ProbeOutcome::Present）。
+        let (progress, log) = progress_log();
+        let cancel = backend.cancel();
+        let options = F101Options {
+            rts_reset: Some(Duration::from_millis(100)),
+            ..options(None)
+        };
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("S3 缺分区读写时经 FEL 恢复，再用 RTS 回连");
+
+        let messages = messages(&log);
+        assert!(
+            !messages.iter().any(|message| message == PROMPT_FEL_MANUAL_RESET),
+            "配置 RTS 时不得要求人工复位：{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| message.contains("RTS") && message.contains("FEL")),
+            "必须说明 FEL 之后由 RTS 复位回 UART：{messages:?}"
+        );
+        assert!(messages.iter().any(|message| message == PROMPT_FEL_MANUAL_ENTER), "FEL 仍要人工进入：{messages:?}");
+
+        let state = backend.log.borrow();
+        assert!(report.bootloader_updated, "必须经 FEL 更新 Bootloader");
+        assert_eq!(partitions(&state), vec!["app", "script"], "FEL 之后 UART 写 app/script");
+        assert_eq!(state.bootloader_flashes.len(), 1, "FEL 只写 Bootloader");
+        let rts = event_position(&state.events, "rts@2");
+        let hello = event_position(&state.events, "hello@2");
+        let flash = event_position(&state.events, "fel-flash");
+        assert!(flash < rts, "FEL 完成之后才回连：{:?}", state.events);
+        assert!(rts < hello, "FEL 之后的回连必须先 RTS 再握手：{:?}", state.events);
+        assert_eq!(report.boot.expect("启动证据").reset, ResetSource::Device, "最终会话有 RESET 能力，仍优先设备 RESET");
     }
 
     // ─── 其他命令 ───
@@ -2635,10 +3243,38 @@ mod tests {
         assert_eq!(backend.log.borrow().loader_opens, 0, "缺端口时不得打开串口");
     }
 
-    /// 硬件前校验：缺 res 镜像时不得打开控制器或串口，也不得访问 FEL。
+    /// 旧 S3 包没有 res 镜像也能完整 run：只写 app/script，硬件前不因 res 报错。
     #[test]
-    fn run_requires_all_images_before_touching_hardware() {
+    fn run_accepts_s3_package_without_res_image() {
         let fixture = Fixture::with_images(&["bootloader", "app", "script"]);
+        assert!(fixture.package.image("res").is_none(), "夹具故意没有 res");
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("缺 res 的旧 S3 包也能 run");
+
+        assert_eq!(report.writes.len(), 2, "只写 app/script");
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert_eq!(state.fel_probes, 0);
+        assert!(state.bootloader_flashes.is_empty());
+    }
+
+    /// 完整 run 仍要求 bootloader/app/script：缺 script 时任何硬件都不得打开。
+    #[test]
+    fn run_requires_run_images_before_touching_hardware() {
+        let fixture = Fixture::with_images(&["bootloader", "app"]);
+        assert!(fixture.package.image("script").is_none());
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
         let (progress, _log) = progress_log();
@@ -2652,9 +3288,12 @@ mod tests {
             &progress,
             Arc::clone(&cancel),
         )
-        .expect_err("缺 res 镜像必须报错");
-        assert!(format!("{error:#}").contains("res"), "{error:#}");
+        .expect_err("缺 script 镜像必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("bootloader/app/script"), "统一镜像清单要写全：{text}");
+        assert!(text.contains("script"), "{text}");
         let state = backend.log.borrow();
+        assert_eq!(state.controller_opens, 0, "硬件前失败：不得打开控制器");
         assert_eq!(state.loader_opens, 0);
         assert!(state.controller_frames.is_empty());
         assert_eq!(state.fel_probes, 0);
@@ -2663,7 +3302,7 @@ mod tests {
     /// run 无法核对启动标记时必须拒绝，而不是刷完再猜。
     #[test]
     fn run_requires_source_id_before_hardware() {
-        let fixture = Fixture::build(&["bootloader", "app", "script", "res"], None);
+        let fixture = Fixture::build(&["bootloader", "app", "script", "res"], None, "f101s3");
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
         let (progress, _log) = progress_log();
@@ -2673,13 +3312,15 @@ mod tests {
             F101Request::Run { script_overlay: None },
             &fixture.package,
             &mut archive,
-            &options(None),
+            &options(Some("COM15")),
             &progress,
             cancel,
         )
         .expect_err("缺少 source_id 必须报错");
         assert!(format!("{error:#}").contains("source_id"), "{error:#}");
-        assert_eq!(backend.log.borrow().loader_opens, 0, "硬件前失败");
+        let state = backend.log.borrow();
+        assert_eq!(state.controller_opens, 0, "硬件前失败：不得打开控制器");
+        assert_eq!(state.loader_opens, 0, "硬件前失败");
     }
 
     /// 清理失败必须显式报告，不能悄悄成功。
@@ -2688,8 +3329,8 @@ mod tests {
         let fixture = Fixture::new();
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
-        // 三个分区都写完之后控制器静默：只有最终的通道释放会失败。
-        backend.log.borrow_mut().silent_after_writes = Some(3);
+        // 两个分区都写完之后控制器静默：只有最终的通道释放会失败。
+        backend.log.borrow_mut().silent_after_writes = Some(2);
         let (progress, log) = progress_log();
         let cancel = backend.cancel();
         let error = execute(
@@ -2704,7 +3345,7 @@ mod tests {
         .expect_err("清理失败必须报错");
         let text = format!("{error:#}");
         assert!(text.contains("释放未确认"), "{text}");
-        assert_eq!(partitions(&backend.log.borrow()), vec!["app", "script", "res"], "写入本身已完成");
+        assert_eq!(partitions(&backend.log.borrow()), vec!["app", "script"], "写入本身已完成");
         let last = messages(&log).pop().unwrap_or_default();
         assert!(last.contains("释放"), "最后一条进度必须说明清理失败：{last}");
     }
@@ -2836,7 +3477,7 @@ mod tests {
         assert_eq!(report.fel.expect("进入过 FEL").entered_by, "controller");
         let state = backend.log.borrow();
         assert_eq!(state.fel_probes, 3, "可重试失败 → 检到设备 → 复查：{:?}", state.events);
-        assert_eq!(partitions(&state), vec!["app", "script", "res"]);
+        assert_eq!(partitions(&state), vec!["app", "script"]);
     }
 
     /// 人工路径：第一次探测是可重试失败，窗口内继续轮询后成功进 FEL。
@@ -2867,7 +3508,7 @@ mod tests {
         assert_eq!(report.fel.expect("进入过 FEL").entered_by, "manual");
         let state = backend.log.borrow();
         assert_eq!(state.fel_probes, 3, "可重试失败 → 检测到设备 → 复查：{:?}", state.events);
-        assert_eq!(partitions(&state), vec!["app", "script", "res"]);
+        assert_eq!(partitions(&state), vec!["app", "script"]);
     }
 
     /// 一直可重试失败：超时错误要带上最后一次探测错误，而不是只报「没出现」。
@@ -2996,5 +3637,33 @@ mod tests {
             ..base
         };
         assert!(format!("{:#}", zero_timeout.validate().unwrap_err()).contains("必须大于 0"));
+    }
+
+    /// RTS 复位：非零脉宽且没有控制器才合法；与控制器互斥，脉宽为 0 必须明确报错。
+    #[test]
+    fn options_validation_gates_rts_reset() {
+        let pulse = Duration::from_millis(100);
+        let base = F101Options {
+            rts_reset: Some(pulse),
+            ..options(None)
+        };
+        let config = base.validate().expect("非零脉宽、没有控制器：合法");
+        assert_eq!(config.rts_reset, Some(pulse));
+        assert_eq!(options(None).validate().expect("未启用 RTS 时行为不变").rts_reset, None);
+
+        let with_controller = F101Options {
+            control_port: Some("COM15".to_string()),
+            ..base
+        };
+        let text = format!("{:#}", with_controller.validate().unwrap_err());
+        assert!(text.contains("RTS"), "{text}");
+        assert!(text.contains("控制器"), "{text}");
+
+        let zero = F101Options {
+            rts_reset: Some(Duration::ZERO),
+            ..options(None)
+        };
+        let text = format!("{:#}", zero.validate().unwrap_err());
+        assert!(text.contains("脉宽必须大于 0ms"), "{text}");
     }
 }

@@ -60,9 +60,9 @@ const GUIDES: &[ModelGuide] = &[
     },
     ModelGuide {
         key: "f101s3",
-        aliases: &["f101", "f101s3"],
-        description: "F101S3（101 分区固件包；USB FEL 刷 Bootloader + 串口加载器写 app/script/res/kv/littlefs）",
-        flash_example: "luatos-cli flash run --soc LuatOS-SoC_V1001_F101S3_101.soc --port COM36 --control-port COM15",
+        aliases: &["f101", "f101s3", "f101s4"],
+        description: "F101S3/F101S4（101 分区固件包；两者完整 run 都只写 app/script、只要求分区能力；S3 可用 USB FEL 刷 Bootloader，S4 没有 FEL 恢复路径、需预装兼容 Bootloader；RTS→RESET 可在同一串口复位，没有 RTS 接线时用 --control-port 控制器）",
+        flash_example: "luatos-cli flash run --soc LuatOS-SoC_V1001_F101S3_101.soc --port COM36 --rts-reset",
         log_example: "luatos-cli log view --port COM36 --baud 115200",
         docs_path: "docs\\models\\f101s3.md",
     },
@@ -191,11 +191,37 @@ mod tests {
 
     #[test]
     fn f101_aliases_share_guide() {
-        for name in ["F101", "f101s3", "F101S3"] {
+        for name in ["F101", "f101s3", "F101S3", "f101s4", "F101S4"] {
             let guide = super::find_model_guide(name).expect("F101 应有型号指南");
             assert_eq!(guide.key, "f101s3");
             assert_eq!(guide.docs_path, "docs\\models\\f101s3.md");
         }
+    }
+
+    /// S3/S4 共用一份指南：说明点明两个型号、统一 Run 规则和 RTS/控制器选择，示例只放可复制命令。
+    #[test]
+    fn f101_guide_covers_both_s3_and_s4_with_rts() {
+        let guide = super::find_model_guide("F101S4").expect("F101S4 应有型号指南");
+        assert!(guide.description.contains("F101S3") && guide.description.contains("F101S4"), "{}", guide.description);
+        assert!(guide.description.contains("RTS") && guide.description.contains("--control-port"), "{}", guide.description);
+        assert!(
+            guide.description.contains("app/script") && guide.description.contains("只要求分区能力"),
+            "{}",
+            guide.description
+        );
+        assert!(!guide.description.contains("app/script/res"), "S3 的 Run 不再写 res: {}", guide.description);
+
+        assert!(guide.flash_example.starts_with("luatos-cli flash run "), "{}", guide.flash_example);
+        assert!(
+            guide.flash_example.contains("--soc") && guide.flash_example.contains("--port") && guide.flash_example.contains("--rts-reset"),
+            "{}",
+            guide.flash_example
+        );
+        assert!(
+            !guide.flash_example.chars().any(|c| matches!(c, '（' | '）' | ';' | '；')),
+            "flash_example 只能放可复制命令，型号/控制器提示应在 description: {}",
+            guide.flash_example
+        );
     }
 
     #[test]

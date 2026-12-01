@@ -1,10 +1,14 @@
-//! F101（F101S3）原生 USB FEL + 串口加载器 + SPI NOR 烧录。
+//! F101（F101S3 / F101S4）原生 USB FEL + 串口加载器 + SPI NOR 烧录。
 //!
-//! USB FEL 只提供「刷 Bootloader」这一条上层入口：镜像、地址、容量全部来自
+//! USB FEL 只提供「刷 Bootloader」这一条上层入口（仅 F101S3）：镜像、地址、容量全部来自
 //! [`F101Package`] 的元数据，调用方无法指定任意 flash 地址。
 //!
-//! 串口加载器见 [`uart`]：按分区写 app/script/kv/littlefs、单次 `MAINTAIN` 写 res、
+//! 串口加载器见 [`uart`]：按分区写 app/script/kv/littlefs、显式请求时单次 `MAINTAIN` 写 res、
 //! 擦除 kv/littlefs、软件复位与启动标记等待；bootloader/upgrade 不经 UART 写入。
+//!
+//! 完整 run 对 F101S3/S4 一致：只要求分区读写、只写 app/script。旧 S3 包里的 res 镜像/分区
+//! 仍可解析，但 run 不会写入。F101S4 另外没有可用的 FEL 恢复路径，
+//! Bootloader 必须是设备上已安装的兼容版本，任何请求都不会枚举 FEL 或写 SPI NOR。
 //!
 //! 协议参考 xfel v1.4.0（MIT，见 `XFEL-LICENSE`）：USB 帧与 SPI helper 见
 //! [`fel`] / [`spinor`] 模块文档。
@@ -42,8 +46,10 @@ use spinor::{erase_window, NorAccess, SpiNor, SpinorInfo};
 pub const BOOTLOADER_PARTITION: &str = "bootloader";
 /// 等待 FEL 设备出现的默认超时（无控制器时覆盖人工按住 FEL 再复位的动作时间）。
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
-/// 完整 run 需要的串口加载器能力：分区读写（app/script）+ res 维护写。
-pub const RUN_REQUIRED_CAPABILITIES: u32 = uart::CAP_PARTITION | uart::CAP_MAINTENANCE;
+/// 完整 run（F101S3/S4 一致）只需要分区读写：run 只写 app/script。
+///
+/// res 维护写只在显式 `WritePartition { partition: "res" }` 时要求，run 不再写 res。
+pub const RUN_REQUIRED_CAPABILITIES: u32 = uart::CAP_PARTITION;
 /// 写入与校验的进度分块（同时也是取消检查粒度）。
 const IO_CHUNK: usize = 4096;
 
@@ -117,13 +123,12 @@ pub(crate) fn egon_image_valid(image: &[u8], partition_size: u32) -> Result<()> 
     Ok(())
 }
 
-/// 校验完整 run 所需的加载器能力。
+/// 校验完整 run 所需的加载器能力：只要分区读写（app/script）。
 ///
 /// deflate、NORREAD、INFO/RESET 都是可选增强：缺少时只放弃对应优化或附加命令，
 /// 不因此把加载器判成「低版本」。
 pub fn ensure_run_capabilities(hello: &HelloInfo) -> Result<()> {
     hello.require_capability(uart::CAP_PARTITION, "分区读写（app/script 写入）")?;
-    hello.require_capability(uart::CAP_MAINTENANCE, "res 维护写入")?;
     Ok(())
 }
 
@@ -245,7 +250,9 @@ impl BootloaderPlan {
 ///
 /// `image` 必须是 `.soc` 里 `bootloader` 分区的镜像字节（[`F101Package::image_bytes`]），
 /// 地址与容量全部取自包元数据；写完后会重新读回并比对 SHA-256。
+/// F101S4 没有 FEL 恢复路径，会在任何镜像校验/USB 等待之前直接拒绝。
 pub fn flash_bootloader(package: &F101Package, image: &[u8], selector: Option<&str>, on_progress: &ProgressCallback, cancel: Arc<AtomicBool>) -> Result<FelVersion> {
+    ensure!(!package.is_s4(), "F101S4 不支持通过 FEL 刷写 Bootloader：请使用已安装的兼容 Bootloader 通过 UART 下载");
     let plan = BootloaderPlan::build(package, image)?;
     check_cancel(&cancel)?;
     let message = format!("等待 F101 FEL 设备（最多 {} 秒）", DEFAULT_WAIT_TIMEOUT.as_secs());
@@ -599,7 +606,7 @@ mod tests {
     /// 校验规则一旦与设备侧不一致，这里就会红。
     #[test]
     fn real_sdk_bootloader_passes_egon_check() {
-        const REAL_SOC: &str = r"D:\github\luatos-sdk-f101s3\projects\luatos\out\windows-101\LuatOS-SoC_V1001_F101S3_101.soc";
+        const REAL_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S3\101\LuatOS-SoC_V1001_F101S3_101.soc";
         if !std::path::Path::new(REAL_SOC).exists() {
             eprintln!("Skipping: {REAL_SOC} not found");
             return;
@@ -774,9 +781,9 @@ mod tests {
 
     // ─── 串口加载器能力门槛 ───
 
-    /// 完整 run 只要求分区写与维护写；deflate/NORREAD/INFO-RESET 缺失不降低版本判定。
+    /// 完整 run（S3/S4 一致）只要分区读写；res 维护写不再参与，deflate/NORREAD/RESET 仍可选。
     #[test]
-    fn run_capabilities_require_partition_and_maintenance_only() {
+    fn run_capabilities_require_partition_only() {
         let base = HelloInfo {
             protocol_version: 2,
             app_limit: 0x38_0000,
@@ -788,7 +795,7 @@ mod tests {
             ..base
         };
         ensure_run_capabilities(&full).expect("能力齐全");
-        assert_eq!(RUN_REQUIRED_CAPABILITIES, uart::CAP_PARTITION | uart::CAP_MAINTENANCE);
+        assert_eq!(RUN_REQUIRED_CAPABILITIES, uart::CAP_PARTITION);
 
         let minimal = HelloInfo {
             capabilities: RUN_REQUIRED_CAPABILITIES,
@@ -796,12 +803,12 @@ mod tests {
         };
         ensure_run_capabilities(&minimal).expect("deflate/NORREAD/RESET 都是可选增强");
 
-        let without_maintenance = HelloInfo {
-            capabilities: 0x1000_000F,
+        // 只有分区读写、没有 res 维护写：完整 run 依然齐全（S3/S4 统一）。
+        let partition_only = HelloInfo {
+            capabilities: uart::CAP_PARTITION,
             ..base
         };
-        let err = format!("{:#}", ensure_run_capabilities(&without_maintenance).unwrap_err());
-        assert!(err.contains("res 维护写入"), "{err}");
+        ensure_run_capabilities(&partition_only).expect("run 不再写 res，不要求维护写");
 
         let without_partition = HelloInfo {
             capabilities: uart::CAP_MAINTENANCE,

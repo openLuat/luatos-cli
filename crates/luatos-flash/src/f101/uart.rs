@@ -1,4 +1,4 @@
-//! F101S3/S4 串口加载器协议（PD6/PD7 DBG 口，115200 8N1，无流控）。
+//! F101S3/S4 串口加载器协议（当前加载器接线 UART1 PB0/PB1，115200 8N1，无流控）。
 //!
 //! 线路帧为 `00 | COBS(version/command/length/session/sequence/payload/CRC32) | 00`：
 //! 帧格式版本固定 `1`，多字节整数小端，CRC-32/IEEE 覆盖帧头与载荷（不含 CRC 字段），
@@ -140,10 +140,21 @@ pub const PHASE_COMMITTED: u32 = 3;
 /// STATUS 阶段：失败。
 pub const PHASE_FAILED: u32 = 4;
 
-/// 启动日志里的构建标记。
+/// 启动日志里的构建标记（旧 S3 固件）。
 pub const BOOT_MARKER: &[u8] = b"F101_BOOT";
-/// 应用就绪标记。
+/// 应用就绪标记（旧 S3 固件）。
 pub const READY_MARKER: &[u8] = b"F101_UART_READY";
+/// 启动日志里的构建标记（当前 SDK 应用）。
+pub const CSDK_BOOT_MARKER: &[u8] = b"F101_CSDK_BOOT";
+/// 应用就绪标记（当前 SDK 应用）。
+pub const CSDK_READY_MARKER: &[u8] = b"F101_CSDK_READY";
+
+/// 两代启动标记：当前 SDK 的 `F101_CSDK_BOOT` 与旧 S3 固件的 `F101_BOOT`。
+///
+/// 两者互不为前缀，`find_last` 取其中最靠后的一条，因此日志里混有两代标记时以最新行为准。
+const BOOT_MARKERS: [&[u8]; 2] = [CSDK_BOOT_MARKER, BOOT_MARKER];
+/// 两代就绪标记：当前 SDK 的 `F101_CSDK_READY` 与旧 S3 固件的 `F101_UART_READY`。
+const READY_MARKERS: [&[u8]; 2] = [CSDK_READY_MARKER, READY_MARKER];
 
 /// 普通命令（含 DATA）的同序号同内容重发上限（含首次发送）。
 const NORMAL_ATTEMPTS: usize = 5;
@@ -398,7 +409,7 @@ fn read_u32(data: &[u8], offset: usize) -> u32 {
 
 // ─── 传输层 ──────────────────────────────────────────────────────────────────
 
-/// 串口最小能力集合：写、读、切速、flush。
+/// 串口最小能力集合：写、读、切速、flush，以及可选的 RTS 复位脉冲。
 ///
 /// `read` 不应长时间阻塞：没有数据时返回 `Ok(0)`，由调用方按轮询间隔重试。
 pub trait UartLink {
@@ -410,15 +421,22 @@ pub trait UartLink {
     fn set_baud(&mut self, baud: u32) -> Result<()>;
     /// 把待发数据推给硬件。
     fn flush(&mut self) -> Result<()>;
+    /// 在同一条串口上做 RTS→RESET 复位：RTS 拉高 `pulse` 后拉低。
+    ///
+    /// 默认实现直接报错：不操作用户手工接线 RTS 的链路（以及测试里的内存 fake）
+    /// 不必被迫实现一个它做不到的能力。
+    fn rts_reset(&mut self, _pulse: Duration) -> Result<()> {
+        bail!("当前 F101 UART 链路不支持 RTS 复位")
+    }
 }
 
-/// 生产用串口适配：115200 8N1、DTR/RTS 均为低、无流控。
+/// 生产用串口适配：115200 8N1、无流控；DTR 恒为低，RTS 默认低、只在配置 RTS 复位时脉冲。
 pub struct SerialLink {
     port: Box<dyn serialport::SerialPort>,
 }
 
 impl SerialLink {
-    /// 打开串口并设置协议要求的 8N1、无流控、DTR/RTS=false。
+    /// 打开串口并设置协议要求的 8N1、无流控、DTR/RTS=false（RTS 只用于可选的复位脉冲）。
     pub fn open(port_name: &str, baud: u32) -> Result<Self> {
         let mut port = serialport::new(port_name, baud)
             .data_bits(serialport::DataBits::Eight)
@@ -429,6 +447,7 @@ impl SerialLink {
             .open()
             .with_context(|| format!("打开 F101 串口 {port_name} 失败"))?;
         // DTR/RTS 拉低：部分 USB 串口适配器的电平会干扰目标板复位电路。
+        // DTR 全程保持低且不参与复位；RTS 只在需要 RTS 复位时由 [`UartLoader::rts_reset`] 脉冲。
         port.write_data_terminal_ready(false).with_context(|| format!("设置 {port_name} DTR 失败"))?;
         port.write_request_to_send(false).with_context(|| format!("设置 {port_name} RTS 失败"))?;
         Ok(Self { port })
@@ -455,6 +474,18 @@ impl UartLink for SerialLink {
 
     fn flush(&mut self) -> Result<()> {
         self.port.flush().context("flush F101 串口失败")
+    }
+
+    /// 同一个串口上：RTS 拉高触发 RESET → 保持 `pulse` → 拉低释放。不重开串口。
+    ///
+    /// 拉低失败最危险：目标可能仍被按在复位里，所以错误里必须直接说明现场状态，
+    /// 由调用方中止流程（不得继续 `HELLO`）。
+    fn rts_reset(&mut self, pulse: Duration) -> Result<()> {
+        self.port.write_request_to_send(true).context("拉高 F101 目标串口 RTS 触发 RESET 失败")?;
+        std::thread::sleep(pulse);
+        self.port
+            .write_request_to_send(false)
+            .context("拉低 F101 目标串口 RTS 释放 RESET 失败：目标可能仍处于 RESET，请检查串口接线或重新上电")
     }
 }
 
@@ -625,12 +656,14 @@ pub struct EraseReport {
     pub first_sector_readback_verified: bool,
 }
 
-/// 启动标记：`F101_BOOT source=<build>` 与 `F101_UART_READY`。
+/// 启动标记：`F101_BOOT`/`F101_CSDK_BOOT source=<build>` 与 `F101_UART_READY`/`F101_CSDK_READY`。
+///
+/// 两代标记都接受，报告不区分来源型号：`boot_source` 始终是设备实际输出的 `source=` 值。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootMarkers {
-    /// `F101_BOOT` 里 `source=` 的值，已与期望构建比对。
+    /// 启动行（`F101_BOOT` 或 `F101_CSDK_BOOT`）里 `source=` 的值，已与期望构建比对。
     pub boot_source: String,
-    /// 已捕获 `F101_UART_READY`。
+    /// 已捕获就绪标记（`F101_UART_READY` 或 `F101_CSDK_READY`）。
     pub ready: bool,
 }
 
@@ -651,7 +684,7 @@ pub struct UartLoader<L: UartLink = SerialLink> {
 }
 
 impl UartLoader<SerialLink> {
-    /// 以 115200 打开串口（8N1、无流控、DTR/RTS=false）。
+    /// 以 115200 打开串口（8N1、无流控、DTR/RTS=false；RTS 只在 RTS 复位时脉冲）。
     pub fn open(port_name: &str) -> Result<Self> {
         let link = SerialLink::open(port_name, DEFAULT_BAUD)?;
         Ok(Self::with_link(link))
@@ -735,7 +768,7 @@ impl<L: UartLink> UartLoader<L> {
             }
         }
         bail!(
-            "{} 秒内未收到 F101 串口加载器的 HELLO 应答（会话 0x{:08X}，序号 0）：请确认 PD6/PD7 接线、设备已进入 Bootloader 且串口为 115200 8N1",
+            "{} 秒内未收到 F101 串口加载器的 HELLO 应答（会话 0x{:08X}，序号 0）：请确认 UART1（PB0/PB1）接线、设备已进入 Bootloader 且串口为 115200 8N1",
             self.timing.hello_window.as_secs_f32(),
             self.session
         )
@@ -784,6 +817,20 @@ impl<L: UartLink> UartLoader<L> {
         self.baud = DEFAULT_BAUD;
         self.pending.clear();
         Ok(())
+    }
+
+    /// 同一条 UART 上的 RTS→RESET 复位（不重开串口、不发 `RESET` 帧）。
+    ///
+    /// 先把主机侧切回 115200：设备复位后永远不会回到高速档，启动日志也只在这个速率上输出。
+    /// 物理复位让会话缓存（[`Self::hello_info`]）失效：pulse 之后若要再发协议命令，必须重新
+    /// `HELLO`；`wait_for_boot` 只读控制台日志，因此启动验证不需要重新握手。
+    /// 随后只 pulse 一次 RTS——复位是物理动作，重试反而会把设备按在复位里。
+    pub fn rts_reset(&mut self, pulse: Duration) -> Result<()> {
+        self.restore_default_baud().context("RTS 复位前切回 115200 失败")?;
+        // 复位后旧会话、旧速率下的残留字节都不再可信；baud 已是 115200 时 restore 不做清理。
+        self.pending.clear();
+        self.hello = None;
+        self.link.rts_reset(pulse).context("目标串口 RTS 复位失败")
     }
 
     /// STATUS 查询（会话内查询，不推进命令序号）。
@@ -1020,41 +1067,43 @@ impl<L: UartLink> UartLoader<L> {
         self.wait_for_boot(expected_source, timeout, cancel)
     }
 
-    /// 等待 `F101_BOOT source=<expected_source>` 与 `F101_UART_READY`。
+    /// 等待启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<expected_source>` 与就绪标记
+    /// `F101_UART_READY`/`F101_CSDK_READY`（两代标记都接受，就绪标记不能由启动行顶替）。
     ///
     /// 先把主机侧速率切回 115200（设备提交/复位后就在这个速率上输出日志），
     /// 再在同一条 UART 上收集文本；`source=` 与期望构建不一致时立即报错，
-    /// 不把「加载器接受跳转」当成「应用已经运行」。
+    /// 不把「加载器接受跳转」当成「应用已经运行」。就绪标记必须出现在启动行之后。
     pub fn wait_for_boot(&mut self, expected_source: &str, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
         self.restore_default_baud()?;
         let deadline = Instant::now() + timeout;
         let mut scan_from = 0usize;
-        let mut boot: Option<String> = None;
-        let mut ready = false;
+        let mut boot: Option<(String, usize)> = None;
+        let mut ready_at: Option<usize> = None;
         loop {
             let scan = self.scan_markers(scan_from);
             scan_from = scan.next;
-            if let Some(source) = scan.boot {
+            if let Some((source, source_end)) = scan.boot {
                 ensure!(source == expected_source, "F101 启动日志的构建 source 不匹配：期望 {expected_source}，实际 {source}");
-                boot = Some(source);
+                // 只保留最新一条启动行：更靠后的行出现后，之前的就绪标记不再算本次证据。
+                boot = Some((source, source_end));
             }
-            if scan.ready {
-                ready = true;
+            if let Some(position) = scan.ready {
+                ready_at = Some(ready_at.map_or(position, |previous| previous.max(position)));
             }
-            if let Some(source) = &boot {
-                if ready {
+            if let Some((source, source_end)) = &boot {
+                if ready_at.is_some_and(|position| position >= *source_end) {
                     return Ok(BootMarkers {
                         boot_source: source.clone(),
-                        ready,
+                        ready: true,
                     });
                 }
             }
             check_cancel(cancel)?;
             if Instant::now() >= deadline {
-                let captured = match (&boot, ready) {
-                    (Some(source), _) => format!("已捕获 F101_BOOT source={source}，缺少 F101_UART_READY"),
-                    (None, true) => "已捕获 F101_UART_READY，缺少 F101_BOOT".to_string(),
-                    (None, false) => "未捕获任何启动标记".to_string(),
+                let captured = match (&boot, ready_at) {
+                    (Some((source, _)), _) => format!("已捕获启动行 source={source}（F101_BOOT/F101_CSDK_BOOT），缺少就绪标记 F101_UART_READY/F101_CSDK_READY"),
+                    (None, Some(_)) => "已捕获就绪标记（F101_UART_READY/F101_CSDK_READY），缺少带 source= 的启动行".to_string(),
+                    (None, None) => "未捕获任何启动标记".to_string(),
                 };
                 bail!("等待 F101 应用启动标记超时（{} 秒）：{captured}", timeout.as_secs_f32());
             }
@@ -1201,11 +1250,12 @@ impl<L: UartLink> UartLoader<L> {
     /// 扫描控制台里新增的启动标记。
     fn scan_markers(&self, from: usize) -> MarkerScan {
         // 标记（以及 source= 的值）可能跨读取块，回看一段重叠区域；
-        // 只认最近一条带完整 `source=` 的 `F101_BOOT`。
+        // 只认最近一条启动行（`F101_CSDK_BOOT` 或 `F101_BOOT`）本行内的 `source=`。
         let start = from.saturating_sub(MARKER_OVERLAP).min(self.console.len());
         let text = &self.console[start..];
-        let boot = find_last_boot_source(text);
-        let ready = find(text, READY_MARKER).is_some();
+        let boot = find_last_boot_source(text).map(|(source, end)| (source, start + end));
+        // 就绪标记必须是前后边界完整的独立标记，位置用来核对它在启动行之后。
+        let ready = find_ready(text).map(|position| start + position);
         MarkerScan {
             boot,
             ready,
@@ -1216,12 +1266,12 @@ impl<L: UartLink> UartLoader<L> {
 
 // ─── 辅助函数 ────────────────────────────────────────────────────────────────
 
-/// 启动标记扫描结果。
+/// 启动标记扫描结果（位置都是控制台内的绝对偏移）。
 struct MarkerScan {
-    /// `F101_BOOT` 的 `source=` 值。
-    boot: Option<String>,
-    /// 是否出现 `F101_UART_READY`。
-    ready: bool,
+    /// 最新启动行的 `source=` 值，以及该值结束处的偏移。
+    boot: Option<(String, usize)>,
+    /// 边界完整的就绪标记偏移。
+    ready: Option<usize>,
     /// 下一次扫描的起点（已收到的位置）。
     next: usize,
 }
@@ -1240,28 +1290,63 @@ fn find_last(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).rposition(|window| window == needle)
 }
 
-/// 从 `F101_BOOT` 之后的文本里解析 `source=` 值（到空白或行尾）。
-fn parse_boot_source(text: &[u8]) -> Option<String> {
-    let position = find(text, b"source=")?;
-    let rest = &text[position + b"source=".len()..];
-    // 必须已经读到终止符，否则说明这一行还没收全，稍后重扫。
-    let end = rest.iter().position(|&byte| !byte.is_ascii_graphic())?;
+/// 从启动标记之后的文本里解析**同一行**的 `source=` 值（到空白或行尾）。
+///
+/// 只认标记所在行：`source=` 出现在后续行（HELLO/COMMIT 等日志）时返回 `None`，不能借用。
+/// 行还没收全（没有 CR/LF，值又一直到缓冲末尾）时同样返回 `None`，等下一轮再扫。
+/// 返回值第二项是值结束处在这段文本里的相对偏移。
+fn parse_boot_source(rest: &[u8]) -> Option<(String, usize)> {
+    let line_end = rest.iter().position(|&byte| byte == b'\r' || byte == b'\n').unwrap_or(rest.len());
+    let line = &rest[..line_end];
+    let position = find(line, b"source=")?;
+    let value_start = position + b"source=".len();
+    let value = &line[value_start..];
+    let end = match value.iter().position(|&byte| !byte.is_ascii_graphic()) {
+        Some(end) => end,
+        // 值一直到行尾：只有整行已收到 CR/LF 才算收全。
+        None if line_end < rest.len() => value.len(),
+        None => return None,
+    };
     if end == 0 {
         return None;
     }
-    Some(String::from_utf8_lossy(&rest[..end]).to_string())
+    Some((String::from_utf8_lossy(&value[..end]).to_string(), value_start + end))
 }
 
-/// 最近一条带完整 `source=` 的 `F101_BOOT`。
-fn find_last_boot_source(text: &[u8]) -> Option<String> {
-    let mut end = text.len();
-    while let Some(position) = find_last(&text[..end], BOOT_MARKER) {
-        if let Some(source) = parse_boot_source(&text[position + BOOT_MARKER.len()..]) {
-            return Some(source);
-        }
-        end = position;
-    }
-    None
+/// 最新一条启动标记所在行的 `source=` 值与值结束位置；该行没收全时不回退到更早的行。
+fn find_last_boot_source(text: &[u8]) -> Option<(String, usize)> {
+    let (position, length) = BOOT_MARKERS
+        .iter()
+        .filter_map(|marker| find_last(text, marker).map(|position| (position, marker.len())))
+        .max_by_key(|(position, _)| *position)?;
+    let (source, end) = parse_boot_source(&text[position + length..])?;
+    Some((source, position + length + end))
+}
+
+fn is_marker_boundary(byte: u8) -> bool {
+    !byte.is_ascii_alphanumeric() && byte != b'_'
+}
+
+/// 最早一处边界完整的就绪标记：前后都不能是 ASCII 字母/数字/下划线，
+/// 避免 `F101_CSDK_READY_FAIL`、`MY_F101_CSDK_READY` 这类形似 token 被当成 ready。
+fn find_ready(text: &[u8]) -> Option<usize> {
+    READY_MARKERS
+        .iter()
+        .filter_map(|marker| {
+            let mut from = 0;
+            while let Some(offset) = find(&text[from..], marker) {
+                let position = from + offset;
+                let after = position + marker.len();
+                let before_ok = position == 0 || is_marker_boundary(text[position - 1]);
+                let after_ok = after == text.len() || is_marker_boundary(text[after]);
+                if before_ok && after_ok {
+                    return Some(position);
+                }
+                from = position + 1;
+            }
+            None
+        })
+        .min()
 }
 
 /// 分区名到协议分区 ID。
@@ -1584,6 +1669,10 @@ mod tests {
         committed: usize,
         maintained: Vec<u32>,
         resets: usize,
+        /// RTS 复位脉冲的脉宽记录（与设备 `RESET` 的 `resets` 分开计数）。
+        rts_pulses: Vec<Duration>,
+        /// 每次 RTS pulse 时主机侧所处的速率（验证「先恢复 115200 再 pulse」）。
+        rts_bauds: Vec<u32>,
     }
 
     impl FakeLoader {
@@ -1614,6 +1703,8 @@ mod tests {
                 committed: 0,
                 maintained: Vec::new(),
                 resets: 0,
+                rts_pulses: Vec::new(),
+                rts_bauds: Vec::new(),
             }
         }
 
@@ -1790,6 +1881,12 @@ mod tests {
         }
 
         fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn rts_reset(&mut self, pulse: Duration) -> Result<()> {
+            self.rts_pulses.push(pulse);
+            self.rts_bauds.push(self.baud);
             Ok(())
         }
     }
@@ -2554,6 +2651,23 @@ mod tests {
         assert_eq!(loader.link().count(CMD_RESET), 0);
     }
 
+    /// RTS 复位不依赖设备能力：必须先切回 115200（日志永远在这个速率上输出）再 pulse 一次，
+    /// 且复位会让会话缓存失效——不是设备 `RESET`，两者不能混计。
+    #[test]
+    fn rts_reset_restores_default_baud_and_pulses_once() {
+        let mut loader = loader_with(FakeLoader::new());
+        loader.hello().unwrap();
+        loader.select_baud(MID_BAUD).unwrap();
+        loader.rts_reset(Duration::from_millis(100)).expect("RTS 复位成功");
+        assert_eq!(loader.current_baud(), DEFAULT_BAUD, "复位后日志固定在 115200");
+        assert_eq!(loader.link().set_baud_calls.last().copied(), Some(DEFAULT_BAUD));
+        assert_eq!(loader.link().rts_pulses, vec![Duration::from_millis(100)], "只 pulse 一次");
+        assert_eq!(loader.link().rts_bauds, vec![DEFAULT_BAUD], "必须先把主机侧切回 115200 再 pulse");
+        assert!(loader.hello_info().is_none(), "物理复位后握手缓存必须失效");
+        assert_eq!(loader.link().resets, 0, "RTS 复位不是设备 RESET");
+        assert_eq!(loader.link().count(CMD_RESET), 0, "RTS 复位不发 RESET 帧");
+    }
+
     #[test]
     fn wait_for_boot_captures_source_and_ready() {
         let mut fake = FakeLoader::new();
@@ -2604,6 +2718,156 @@ mod tests {
         let mut loader = loader_with(fake);
         let markers = loader.wait_for_boot("cross-chunk", Duration::from_millis(200), &no_cancel()).unwrap();
         assert_eq!(markers.boot_source, "cross-chunk");
+        assert!(markers.ready);
+    }
+
+    /// 当前 SDK 应用输出 `F101_CSDK_BOOT board=.. model=.. source=..` 与 `F101_CSDK_READY`。
+    #[test]
+    fn wait_for_boot_accepts_current_csdk_markers() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"\r\nF101_CSDK_BOOT board=air101 model=f101s3 source=csdk-build-7\r\nlua ok\r\nF101_CSDK_READY\r\n");
+        let mut loader = loader_with(fake);
+        loader.hello().unwrap();
+        loader.select_baud(MID_BAUD).unwrap();
+        let markers = loader.wait_for_boot("csdk-build-7", Duration::from_millis(200), &no_cancel()).unwrap();
+        assert_eq!(
+            markers,
+            BootMarkers {
+                boot_source: "csdk-build-7".to_string(),
+                ready: true
+            }
+        );
+        assert_eq!(loader.current_baud(), DEFAULT_BAUD, "监听启动日志前必须切回 115200");
+    }
+
+    /// 新一代标记被多次 read 拆开（包括标记名本身）时仍要拼出 source 与 ready。
+    #[test]
+    fn csdk_markers_survive_chunk_boundaries() {
+        let mut fake = FakeLoader::new();
+        fake.read_chunk = 4;
+        fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=split-build\r\n");
+        fake.inject(b"lua ok\r\nF101_CSDK_READY\r\n");
+        let mut loader = loader_with(fake);
+        let markers = loader.wait_for_boot("split-build", Duration::from_millis(500), &no_cancel()).unwrap();
+        assert_eq!(markers.boot_source, "split-build");
+        assert!(markers.ready);
+    }
+
+    /// 当前标记同样必须与包内 `source_id` 完全一致，不能只看到任意 source= 就放行。
+    #[test]
+    fn wait_for_boot_rejects_other_csdk_source() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=older-csdk-build\r\nF101_CSDK_READY\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(200), &no_cancel()).unwrap_err());
+        assert!(err.contains("source 不匹配"), "{err}");
+        assert!(err.contains("older-csdk-build"), "{err}");
+    }
+
+    /// `F101_CSDK_BOOT` 只是启动行，不是就绪标记：没有 `F101_CSDK_READY` 就必须超时。
+    #[test]
+    fn csdk_boot_marker_alone_is_not_ready() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=only-boot\r\nlua starting at 0x20000\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("only-boot", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
+        assert!(err.contains("only-boot"), "{err}");
+        assert!(err.contains("就绪"), "必须说明缺少就绪标记而不是启动行：{err}");
+    }
+
+    /// 只有就绪标记、没有启动行时同样不算启动证据。
+    #[test]
+    fn csdk_ready_alone_is_not_boot_evidence() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_READY\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
+        assert!(err.contains("已捕获就绪标记"), "错误里应说明只看到就绪标记：{err}");
+        assert!(err.contains("缺少带 source="), "错误里应说明缺少启动行：{err}");
+    }
+
+    /// 其它日志里的 `source=`（HELLO/COMMIT/starting at）不能顶替启动行。
+    #[test]
+    fn non_boot_logs_do_not_supply_boot_source() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"HELLO source=expected-build\r\nCOMMIT source=expected-build\r\nstarting at 0x20000 source=expected-build\r\nF101_CSDK_READY\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
+    }
+
+    /// M1：`source=` 只认启动标记所在行，后续行（HELLO/COMMIT）里的 source= 不能顶替。
+    #[test]
+    fn csdk_boot_line_without_source_does_not_borrow_later_lines() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_BOOT board=air101\r\nHELLO source=expected-build\r\nF101_CSDK_READY\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
+        assert!(!err.contains("已捕获启动行"), "不得把后续行的 source= 当启动行：{err}");
+    }
+
+    /// M1（legacy）：`F101_BOOT` 同理只认本行，不借用后一行。
+    #[test]
+    fn legacy_boot_line_without_source_does_not_borrow_later_lines() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_BOOT profile=101\r\nCOMMIT source=expected-build\r\nF101_UART_READY\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
+        assert!(!err.contains("已捕获启动行"), "不得把后续行的 source= 当启动行：{err}");
+    }
+
+    /// L1：就绪标记必须前后都不是 ASCII 字母/数字/下划线。
+    #[test]
+    fn ready_marker_requires_word_boundaries() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=expected-build\r\nF101_CSDK_READY_FAIL\r\nMY_F101_CSDK_READY\r\nXF101_UART_READY\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("等待 F101 应用启动标记超时"), "形似就绪标记的 token 不能算 ready：{err}");
+    }
+
+    /// L2：ready 出现在启动行之前不算本次证据。
+    #[test]
+    fn ready_before_boot_line_is_not_evidence() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_READY\r\nF101_CSDK_BOOT board=air101 model=f101s3 source=expected-build\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("等待 F101 应用启动标记超时"), "boot 前的 ready 不能当本次证据：{err}");
+        assert!(err.contains("缺少就绪标记"), "错误里应指出缺少本次的就绪标记：{err}");
+    }
+
+    /// L3：最新启动行还没收全时不得回退到更早的启动行/旧 source。
+    #[test]
+    fn incomplete_latest_boot_line_does_not_fall_back_to_earlier_source() {
+        let head = b"F101_BOOT profile=101 source=old-build\r\nF101_CSDK_BOOT board=air101";
+        let tail = b" model=f101s3 source=new-build\r\nF101_CSDK_READY\r\n";
+        let mut fake = FakeLoader::new();
+        fake.read_chunk = head.len();
+        fake.inject(head);
+        fake.inject(tail);
+        let mut loader = loader_with(fake);
+        loader.pump().unwrap();
+        let scan = loader.scan_markers(0);
+        assert!(scan.boot.is_none(), "最新启动行未收全时不得回退到旧 source：{:?}", scan.boot);
+        loader.pump().unwrap();
+        let markers = loader.wait_for_boot("new-build", Duration::from_millis(200), &no_cancel()).unwrap();
+        assert_eq!(markers.boot_source, "new-build");
+        assert!(markers.ready);
+    }
+
+    /// 两代标记可以混用：工具按标记本身判断，不按型号/固件代次。
+    #[test]
+    fn mixed_generation_markers_are_accepted() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=mixed-build\r\nlua ok\r\nF101_UART_READY\r\n");
+        let mut loader = loader_with(fake);
+        let markers = loader.wait_for_boot("mixed-build", Duration::from_millis(200), &no_cancel()).unwrap();
+        assert_eq!(markers.boot_source, "mixed-build");
         assert!(markers.ready);
     }
 

@@ -1,4 +1,4 @@
-// F101S3 分区化 SOC（format = f101s3-partitioned-soc-v1）的强类型元数据与硬件前校验。
+// F101 分区化 SOC（format = f101s3-partitioned-soc-v1 / f101s4-partitioned-soc-v1）的强类型元数据与硬件前校验。
 //
 // 该格式没有 legacy 的 rom/script/download 字段，固件与地址都由 partitions/images 描述；
 // 所有偏移都以 info.json 为准，本模块不硬编码任何分区地址。
@@ -13,11 +13,15 @@ use crate::info::{deserialize_size_flex, deserialize_size_flex_required, SocChip
 use crate::{ChipFamily, SocArchive};
 
 /// F101S3 分区化 SOC 的 format 标识。
-pub const F101_FORMAT: &str = "f101s3-partitioned-soc-v1";
-/// F101S3 的 firmware_type（101 固件包）。
+pub const F101S3_FORMAT: &str = "f101s3-partitioned-soc-v1";
+/// F101S4 分区化 SOC 的 format 标识。
+pub const F101S4_FORMAT: &str = "f101s4-partitioned-soc-v1";
+/// 兼容别名，等价于 [`F101S3_FORMAT`] 这个 S3 显式常量。
+pub const F101_FORMAT: &str = F101S3_FORMAT;
+/// F101 的 firmware_type（101 固件包）。
 pub const F101_FIRMWARE_TYPE: u64 = 101;
-/// 完整 run 依赖的镜像分区角色；偏移一律取自包内 partitions。
-pub const F101_RUN_PARTITIONS: [&str; 4] = ["bootloader", "app", "script", "res"];
+/// F101 完整 run 依赖的镜像分区角色：S3/S4 共用同一份 Bootloader，都只要求 bootloader/app/script。
+pub const F101_RUN_PARTITIONS: [&str; 3] = ["bootloader", "app", "script"];
 /// info.json 未给出 erase_size 时的缺省擦除块大小（字节）。
 pub const F101_DEFAULT_ERASE_SIZE: u64 = 4096;
 
@@ -41,12 +45,23 @@ pub struct F101Info {
 }
 
 impl F101Info {
-    /// 元数据头部校验：format、chip、firmware_type、flash_size；不访问归档内容。
+    /// 是否为 F101S4 包（chip.type 为 f101s4，大小写不敏感）。
+    pub fn is_s4(&self) -> bool {
+        self.chip.chip_type.eq_ignore_ascii_case("f101s4")
+    }
+
+    /// 元数据头部校验：chip 族、format 与型号配套、firmware_type、flash_size；不访问归档内容。
     pub fn validate_header(&self) -> Result<()> {
-        ensure!(self.format == F101_FORMAT, "不支持的 F101 SOC 格式: {}（期望 {F101_FORMAT}）", self.format);
+        // 先判芯片族：非 F101 芯片的问题与 format 版本无关，报 chip.type 才不误导。
         ensure!(
             ChipFamily::from_chip_type(&self.chip.chip_type) == ChipFamily::F101,
-            "F101 SOC 的 chip.type 不受支持: {}（期望 f101/f101s3）",
+            "F101 SOC 的 chip.type 不受支持: {}（期望 f101/f101s3/f101s4）",
+            self.chip.chip_type
+        );
+        ensure!(
+            (self.format == F101S3_FORMAT && !self.is_s4()) || (self.format == F101S4_FORMAT && self.is_s4()),
+            "不支持的 F101 SOC 格式/型号组合: format={} chip={}",
+            self.format,
             self.chip.chip_type
         );
         ensure!(
@@ -152,11 +167,7 @@ pub struct F101Package {
 impl F101Package {
     /// 从已打开的归档加载并校验 F101 包；legacy SOC 会明确报错。
     pub fn load(archive: &mut SocArchive) -> Result<Self> {
-        let info = archive
-            .info()
-            .f101_meta()
-            .cloned()
-            .context("不是 F101 分区化 SOC（info.json 缺少 f101s3-partitioned-soc-v1 元数据）")?;
+        let info = archive.info().f101_meta().cloned().context("不是 F101 分区化 SOC（info.json 缺少 F101 分区化元数据）")?;
         info.validate_header()?;
         let flash_size = u32::try_from(info.flash_size).context("F101 flash_size 超出 32 位地址空间")?;
         let erase_size = u32::try_from(info.erase_size()).context("F101 erase_size 超出 32 位地址空间")?;
@@ -180,6 +191,11 @@ impl F101Package {
     /// 原始 F101 元数据（含 psram、source_id 等未校验字段）。
     pub fn info(&self) -> &F101Info {
         &self.info
+    }
+
+    /// 是否为 F101S4 包（委托元数据的型号判断）。
+    pub fn is_s4(&self) -> bool {
+        self.info.is_s4()
     }
 
     /// flash 容量（字节）。
@@ -222,7 +238,7 @@ impl F101Package {
         self.image(partition).with_context(|| format!("F101 SOC 缺少分区 {partition} 的镜像"))
     }
 
-    /// 完整 run 所需的 bootloader/app/script/res 镜像都必须存在。
+    /// 完整 run 所需的镜像：S3/S4 统一为 bootloader/app/script；res 不参与 run。
     pub fn require_run_images(&self) -> Result<()> {
         for partition in F101_RUN_PARTITIONS {
             self.require_image(partition)?;
@@ -239,9 +255,12 @@ impl F101Package {
     }
 }
 
-/// info.json 是否声明为 F101 分区化 SOC（format 标记或 f101/f101s3 芯片名）。
+/// info.json 是否声明为 F101 分区化 SOC（S3/S4 format 标记或 f101/f101s3/f101s4 芯片名）。
 pub fn is_f101_info(value: &serde_json::Value) -> bool {
-    let format_matches = value.get("format").and_then(|format| format.as_str()).is_some_and(|format| format == F101_FORMAT);
+    let format_matches = value
+        .get("format")
+        .and_then(|format| format.as_str())
+        .is_some_and(|format| format == F101S3_FORMAT || format == F101S4_FORMAT);
     let chip_matches = value
         .get("chip")
         .and_then(|chip| chip.get("type"))
@@ -372,7 +391,8 @@ mod tests {
     use crate::SocInfo;
     use std::io::Write;
 
-    const REAL_SOC: &str = r"D:\github\luatos-sdk-f101s3\projects\luatos\out\windows-101\LuatOS-SoC_V1001_F101S3_101.soc";
+    const REAL_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S3\101\LuatOS-SoC_V1001_F101S3_101.soc";
+    const REAL_S4_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S4\101\LuatOS-SoC_V1001_F101S4_101.soc";
     const IMAGE_PARTITIONS: [&str; 4] = ["bootloader", "app", "script", "res"];
     const PARTITIONS: [(&str, u64, u64); 5] = [
         ("bootloader", 0x00000, 0x10000),
@@ -476,7 +496,7 @@ mod tests {
         })
     }
 
-    /// 真实 SDK 101 包：元数据、分区、镜像与哈希全部校验通过。
+    /// 真实 SDK 101 包：当前三镜像布局（reserved 无 res），元数据、分区、镜像与哈希全部校验通过。
     #[test]
     fn real_f101s3_soc_loads_and_validates() {
         if !std::path::Path::new(REAL_SOC).exists() {
@@ -491,8 +511,8 @@ mod tests {
         assert_eq!(info.download.bl_addr.as_deref(), Some("0x0"));
         assert_eq!(info.download.app_addr.as_deref(), Some("0x20000"));
         assert_eq!(info.download.script_addr.as_deref(), Some("0x3A0000"));
-        assert_eq!(info.download.fs_addr.as_deref(), Some("0xE70000"));
-        assert_eq!(info.download.fskv_addr.as_deref(), Some("0xFF0000"));
+        assert_eq!(info.download.fs_addr.as_deref(), Some("0xE80000"));
+        assert_eq!(info.download.fskv_addr.as_deref(), Some("0xE70000"));
 
         let mut archive = SocArchive::open(REAL_SOC).expect("SocArchive::open");
         assert!(archive.info().f101_meta().is_some());
@@ -500,18 +520,105 @@ mod tests {
         assert_eq!(package.flash_size(), 16 * 1024 * 1024);
         assert_eq!(package.erase_size(), 4096);
         assert_eq!(package.partitions().len(), 7);
+        assert_eq!(package.images().len(), 3, "当前 SDK 的 S3 包只有 bootloader/app/script 三个镜像");
+        assert!(package.image("res").is_none(), "reserved 不是 res，不应有 res 镜像");
         assert_eq!(package.partition("app").unwrap().offset, 0x020000);
-        assert_eq!(package.partition("kv").unwrap().end(), 0x1000000);
-        package.require_run_images().expect("完整 run 所需镜像齐全");
-        assert_eq!(package.image("res").unwrap().file, "default-regular.ttf");
+        assert_eq!(package.partition("script").unwrap().offset, 0x3A0000);
+        assert_eq!(package.partition("kv").unwrap().offset, 0xE70000);
+        assert_eq!(package.partition("littlefs").unwrap().offset, 0xE80000);
+        assert_eq!(package.partition("littlefs").unwrap().end(), 0x1000000);
+        package.require_run_images().expect("S3 完整 run 只要求 bootloader/app/script");
         assert_eq!(package.image("bootloader").unwrap().bytes, 40960);
 
         let bootloader = package.image_bytes("bootloader", &mut archive).expect("image_bytes");
         assert_eq!(bootloader.len(), 40960);
         assert_eq!(format!("{:x}", sha2::Sha256::digest(&bootloader)), package.image("bootloader").unwrap().sha256);
-        assert_eq!(package.image_bytes("script", &mut archive).expect("script bytes").len(), 40106);
+        assert_eq!(package.image_bytes("script", &mut archive).expect("script bytes").len(), 38480);
         assert!(!package.image_bytes("app", &mut archive).expect("app bytes").is_empty());
         assert_eq!(F101Package::load_from_soc(REAL_SOC).expect("load_from_soc").flash_size(), 16 * 1024 * 1024);
+    }
+
+    /// 真实 S4 101 包：3 个角色镜像、无 res，元数据与哈希全部校验通过。
+    #[test]
+    fn real_f101s4_soc_loads_and_validates() {
+        if !std::path::Path::new(REAL_S4_SOC).exists() {
+            eprintln!("Skipping: {REAL_S4_SOC} not found");
+            return;
+        }
+        let info: SocInfo = crate::read_soc_info(REAL_S4_SOC).expect("read_soc_info");
+        assert_eq!(info.family(), ChipFamily::F101);
+        assert_eq!(info.rom.file, "app.img");
+        assert_eq!(info.download.app_addr.as_deref(), Some("0x20000"));
+
+        let package = F101Package::load_from_soc(REAL_S4_SOC).expect("load_from_soc");
+        assert!(package.is_s4());
+        assert_eq!(package.partitions().len(), 7);
+        assert_eq!(package.images().len(), 3);
+        assert!(package.image("res").is_none());
+        package.require_run_images().expect("S3/S4 完整 run 都只需 bootloader/app/script");
+    }
+
+    /// S4 元数据使用自己的 format，且完整 run 不再要求 res 镜像。
+    #[test]
+    fn s4_metadata_uses_its_own_format() {
+        let mut metadata = test_metadata();
+        metadata["format"] = serde_json::json!(F101S4_FORMAT);
+        metadata["chip"] = serde_json::json!({"type": "f101s4"});
+        metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != "res");
+        let (_file, result) = load_with(metadata);
+        let package = result.expect("S4 元数据应当通过校验");
+        assert!(package.is_s4());
+        assert!(package.image("res").is_none());
+        package.require_run_images().expect("S4 完整 run 无需 res");
+    }
+
+    /// S3/S4 逐个缺 bootloader/app/script 都要报错；res 不在完整 run 的清单里。
+    #[test]
+    fn missing_run_image_is_reported_for_both_models() {
+        for (format, chip) in [(F101S3_FORMAT, "f101s3"), (F101S4_FORMAT, "f101s4")] {
+            for partition in F101_RUN_PARTITIONS {
+                let mut metadata = test_metadata();
+                metadata["format"] = serde_json::json!(format);
+                metadata["chip"] = serde_json::json!({"type": chip});
+                if chip == "f101s4" {
+                    metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != "res");
+                }
+                metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != partition);
+                let (_file, result) = load_with(metadata);
+                let package = result.expect("缺少必需镜像仍可加载");
+                assert!(package.image(partition).is_none());
+                let err = format!("{:#}", package.require_run_images().unwrap_err());
+                assert!(err.contains(partition), "{format} 缺少 {partition} 时应当报出分区名: {err}");
+            }
+        }
+    }
+
+    /// format 与芯片型号必须配套：错误必须同时给出实际 format 与 chip，便于定位。
+    #[test]
+    fn rejects_format_and_model_mismatch() {
+        for (format, chip) in [(F101S3_FORMAT, "f101s4"), (F101S4_FORMAT, "f101"), (F101S4_FORMAT, "f101s3")] {
+            let mut metadata = test_metadata();
+            metadata["format"] = serde_json::json!(format);
+            metadata["chip"] = serde_json::json!({"type": chip});
+            let err = load_error(metadata);
+            assert!(err.contains("格式/型号组合"), "format={format} chip={chip} 的错误缺少组合诊断: {err}");
+            assert!(err.contains(&format!("format={format}")), "format={format} chip={chip} 的错误缺少实际 format: {err}");
+            assert!(err.contains(&format!("chip={chip}")), "format={format} chip={chip} 的错误缺少实际 chip: {err}");
+        }
+    }
+
+    /// 非 F101 芯片即使带 S4 format 也报 chip.type，不产生误导性的格式/型号诊断。
+    #[test]
+    fn non_f101_chip_is_reported_as_chip_error() {
+        for chip in ["air8101", "bk72xx"] {
+            let mut metadata = test_metadata();
+            metadata["format"] = serde_json::json!(F101S4_FORMAT);
+            metadata["chip"] = serde_json::json!({"type": chip});
+            let err = load_error(metadata);
+            assert!(err.contains(chip), "错误应当包含实际芯片名 {chip}: {err}");
+            assert!(err.contains("chip.type"), "错误应当指向 chip.type: {err}");
+            assert!(!err.contains("不支持的 F101 SOC 格式"), "不应给出格式/型号诊断: {err}");
+        }
     }
 
     /// 合法包暴露分区、镜像查找与必需镜像检查。
@@ -532,7 +639,7 @@ mod tests {
         assert_eq!(package.image_by_file("script.bin").unwrap().partition, "script");
         assert!(package.image("kv").is_none());
         assert!(package.image("missing").is_none());
-        package.require_run_images().expect("4 个角色镜像齐全");
+        package.require_run_images().expect("res 之外的 3 个角色镜像齐全");
         assert!(format!("{:#}", package.require_image("kv").unwrap_err()).contains("kv"));
         assert_eq!(package.info().source_id.as_deref(), Some("f101-test-source"));
     }
@@ -644,15 +751,15 @@ mod tests {
         assert!(err.contains("不存在于 .soc 归档中"), "{err}");
     }
 
+    /// 旧 S3 包里的 res 镜像不参与完整 run：没有 res 也必须能通过必需镜像检查。
     #[test]
-    fn missing_run_image_is_reported() {
+    fn s3_run_images_do_not_require_res() {
         let mut metadata = test_metadata();
         metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != "res");
         let (_file, result) = load_with(metadata);
-        let package = result.expect("缺少可选镜像仍可加载");
+        let package = result.expect("缺少 res 镜像仍可加载");
         assert!(package.image("res").is_none());
-        let err = format!("{:#}", package.require_run_images().unwrap_err());
-        assert!(err.contains("res"), "{err}");
+        package.require_run_images().expect("S3 完整 run 不要求 res");
     }
 
     #[test]

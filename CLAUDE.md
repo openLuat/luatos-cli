@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概述
 
-luatos-cli 是 LuatOS 的纯 Rust 命令行工具集，覆盖刷机、日志、项目管理、固件资源下载与构建、FOTA 打包、多芯片支持（Air8101/BK7258、Air6208/XT804、Air1601/Air1602/Air1603/Air1604/CCM4211、Air8000/EC718、Air8609W（D126）、F101S3）。D126 通过 `luatos-flash::d126` 直接实现 ArtInChip AIC USB 升级协议（`nusb`，VID 0x33C3 / PID 0x6677），支持 `flash run` / `flash script` / `soc inject-scripts` 与 LFTA `fota build`。F101S3（101 分区固件包）通过 `luatos-flash::f101` 实现 USB FEL（`1F3A:EFE8`，只刷 Bootloader）与串口加载器（COBS/CRC32 帧，写 app/script/res/kv/littlefs），升级按加载器能力位决定是否回退 FEL，协议见 `docs/f101-flash-protocol.md`。
+luatos-cli 是 LuatOS 的纯 Rust 命令行工具集，覆盖刷机、日志、项目管理、固件资源下载与构建、FOTA 打包、多芯片支持（Air8101/BK7258、Air6208/XT804、Air1601/Air1602/Air1603/Air1604/CCM4211、Air8000/EC718、Air8609W（D126）、F101S3/F101S4）。D126 通过 `luatos-flash::d126` 直接实现 ArtInChip AIC USB 升级协议（`nusb`，VID 0x33C3 / PID 0x6677），支持 `flash run` / `flash script` / `soc inject-scripts` 与 LFTA `fota build`。F101S3/F101S4（101 分区固件包）通过 `luatos-flash::f101` 实现串口加载器（COBS/CRC32 帧，写 app/script/kv/littlefs；`res` 只在库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写入时使用，CLI 无入口、不会更新/补写旧包 res）与仅 S3 可用的 USB FEL（`1F3A:EFE8`，只刷 Bootloader）：S3/S4 共用同一份 Bootloader，完整 `flash run` 统一只写 app/script 且只要求分区能力；S3 升级按加载器能力位决定是否回退 FEL，S4 没有 `res` 也没有 FEL 恢复路径，并支持 RTS→RESET 同口复位；协议见 `docs/f101-flash-protocol.md`。
 
 ## 常用命令
 
@@ -34,8 +34,8 @@ Linux 上 `serialport` 需要系统依赖：`libudev-dev` 与 `pkg-config`（CI 
 Cargo workspace（`Cargo.toml`）包含 11 个 crate：
 
 - **crates/luatos-cli** — 二进制入口。`main.rs` 用 clap 派生宏定义子命令树（`serial` / `soc` / `flash` / `log` / `project` / `build` / `resource` / `device` / `doctor` / `fota` / `guide` / `trun` / `hzv` / `version`）。各 `cmd_*.rs` 模块实现业务逻辑，全局 `--format text|json|jsonl` 决定输出形式；关键模块：`keyword.rs`（`flash test` 与 `trun` 共用的关键字判定）、`cmd_trun.rs`（testcase 单点调试）、`cmd_doctor.rs`（环境诊断）、`cmd_guide.rs`（型号二级帮助）、`cmd_hzv.rs`（HZV 独立子命令入口）。
-- **crates/luatos-flash** — 刷机协议：BK7258（Air8101）、XT804（Air6208/Air101/Air103）、CCM4211（Air1601/Air1602/Air1603/Air1604）、EC718（Air8000/Air780）、D126（USB AIC 升级协议）、F101（F101S3：USB FEL 只刷 Bootloader + 串口加载器写 app/script/res/kv/littlefs）、Air6201 外置 SPI。每个芯片一个模块，公共类型为 `FlashProgress` 与 `ProgressCallback = Box<dyn Fn(&FlashProgress) + Send>`。`script.rs` 是各芯片族脚本镜像的统一构建入口（`build_script_image` / `validate_script_image_for_family` / `script_write_alignment`）。`raw.rs` 的 `RawChip` 是任意地址读写协议的能力表；`RawChip::from_family` 是 `ChipFamily → raw 协议` 的唯一映射入口。SOC 包内资源（rom.bin、fdl、ramrun 等）一律经 `luatos_soc::SocArchive` 纯内存读取，不再解压到临时目录或调用外部刷机 exe；脚本编译/ctx 合入/XT804 文件系统合并同样全内存完成。
-- **crates/luatos-soc** — SOC 固件包（ZIP+7z）解析、解包、打包、注入（`combine.rs`）、OTA 包生成。`f101.rs` 解析 `f101s3-partitioned-soc-v1` 分区化包（`firmware_type=101`，分区/镜像几何与 SHA-256 全在硬件前校验）。`ota.rs` 含 LZMA SDK 的 FFI 绑定（`lzma_sdk_compress`），`pack.rs` 为纯 Rust ZIP/7z 打包。
+- **crates/luatos-flash** — 刷机协议：BK7258（Air8101）、XT804（Air6208/Air101/Air103）、CCM4211（Air1601/Air1602/Air1603/Air1604）、EC718（Air8000/Air780）、D126（USB AIC 升级协议）、F101（F101S3/F101S4：USB FEL 只刷 Bootloader（仅 S3）+ 串口加载器写 app/script/kv/littlefs，完整 run 对 S3/S4 都只写 app/script；仅库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写 res 才要求维护能力（CLI 无入口、不更新/补写旧包 res），S4 没有 res；支持 RTS→RESET 同口复位）、Air6201 外置 SPI。每个芯片一个模块，公共类型为 `FlashProgress` 与 `ProgressCallback = Box<dyn Fn(&FlashProgress) + Send>`。`script.rs` 是脚本镜像的统一构建入口（`build_script_image` / `validate_script_image_for_family` / `script_write_alignment`；F101 的 `--script` 例外：直接用 LuaDB 构建器按包内 script 分区容量生成只含用户目录的完整镜像，目录 `.lua` 编译为 64 位 luac、`--luac-debug` 生效，不读取包内 script.bin）。`raw.rs` 的 `RawChip` 是任意地址读写协议的能力表；`RawChip::from_family` 是 `ChipFamily → raw 协议` 的唯一映射入口。SOC 包内资源（rom.bin、fdl、ramrun 等）一律经 `luatos_soc::SocArchive` 纯内存读取，不再解压到临时目录或调用外部刷机 exe；脚本编译/ctx 合入/XT804 文件系统合并同样全内存完成。
+- **crates/luatos-soc** — SOC 固件包（ZIP+7z）解析、解包、打包、注入（`combine.rs`）、OTA 包生成。`f101.rs` 解析 `f101s3-partitioned-soc-v1` / `f101s4-partitioned-soc-v1` 分区化包（`firmware_type=101`，分区/镜像几何与 SHA-256 全在硬件前校验；S3/S4 当前 SDK 包都没有 `res`，旧版 S3 包可解析但 Run 忽略）。`ota.rs` 含 LZMA SDK 的 FFI 绑定（`lzma_sdk_compress`），`pack.rs` 为纯 Rust ZIP/7z 打包。
 - **crates/luatos-luadb** — LuaDB 文件系统镜像打包，含进程内静态链接的 32/64 位 Lua 5.3 编译器、mklfs/LittleFS 构建器与 BK CRC16 framing。
 - **crates/luatos-codec** — 零依赖的协议基础算法（Beken CRC16 / 32+2 帧化 / 解帧）。`luatos-luadb` 与 `luatos-soc` 共用，避免同一算法两份实现。
 - **crates/luatos-serial** — 串口枚举、文本/二进制日志流。
@@ -108,7 +108,7 @@ Cargo workspace（`Cargo.toml`）包含 11 个 crate：
 - `rustfmt.toml` 设置 `max_width = 180`。
 - CI（`.github/workflows/ci.yml`）三作业：ubuntu/windows/macos 矩阵跑 `check` + `build` + `test`；`clippy -D warnings`；`fmt --check`。
 - 文档与协议说明（`docs/air8101-flash-protocol.md`、`docs/ccm4211-flash-protocol.md` 等）是规格来源，新协议开发前先读对应文档。
-- 型号文档按芯片族拆分到 `docs/models/`：`air1601-air1604.md` / `air8000-ec7xx.md` / `air8101-bk72xx.md` / `air6208-xt804.md` / `d126.md` / `f101s3.md`。
+- 型号文档按芯片族拆分到 `docs/models/`：`air1601-air1604.md` / `air8000-ec7xx.md` / `air8101-bk72xx.md` / `air6208-xt804.md` / `d126.md` / `f101s3.md`（标题与内容覆盖 F101S3/F101S4，文件名保留）。
 - `docs/superpowers/` 下有 plans/ 与 specs/，是设计文档与实施计划。
 
 ## 语言

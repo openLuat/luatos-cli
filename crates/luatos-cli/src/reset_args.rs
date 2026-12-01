@@ -1,6 +1,7 @@
 use clap::Args;
 use luatos_flash::f101::workflow::{DEFAULT_EN_CHANNEL, DEFAULT_FEL_CHANNEL};
 use luatos_flash::f101::F101Options;
+use std::time::Duration;
 
 /// F101 的 `--fel-device` 缺省值：交给 FEL 自动挑选唯一的 1F3A:EFE8 设备。
 pub const F101_FEL_DEVICE_AUTO: &str = "auto";
@@ -8,9 +9,12 @@ pub const F101_FEL_DEVICE_AUTO: &str = "auto";
 /// Shared reset arguments — can be flattened into any subcommand that needs
 /// to reset the device via RTS before starting its main operation.
 ///
-/// F101 不走 RTS：复位/进入 FEL 由光耦控制器的 EN/FEL 通道完成，因此这里同时承载
-/// `--control-port`/`--en-channel`/`--fel-channel`/`--fel-device` 四个扁平参数。
-/// 其余芯片族忽略这些字段，行为保持不变。
+/// F101 也支持这条路径：`--rts-reset` 的脉宽会作为目标 UART（8N1，DTR 恒低）上的
+/// RTS→RESET 脉冲交给 F101 工作流，复位与握手在同一条目标串口上完成；握手与启动标记
+/// 窗口覆盖启动等待，因此 F101 不使用 `--boot-wait-ms`。
+/// `--control-port`/`--en-channel`/`--fel-channel`/`--fel-device` 仍供外部光耦控制器
+/// 自动 EN 复位/进入 FEL；RTS 与控制器互斥（只选一种复位方式），DTR 不参与 F101 复位。
+/// 其余芯片族忽略这些 F101 字段，行为保持不变。
 #[derive(Args, Debug, Clone)]
 pub struct ResetArgs {
     /// Send RTS reset pulse before starting the operation
@@ -58,13 +62,16 @@ impl Default for ResetArgs {
 }
 
 impl ResetArgs {
-    /// 转换为 F101 刷机选项：控制通道与 FEL 选择器来自扁平参数，RTS 复位不参与。
+    /// 转换为 F101 刷机选项：RTS 复位、控制通道与 FEL 选择器都来自扁平参数。
     ///
-    /// 速率、超时与主机时序取 [`F101Options::default`]；调用方可继续用 builder 覆盖。
+    /// `--rts-reset` 设置时，`--rts-reset-ms` 就是目标串口 RTS→RESET 的脉宽；未设置时
+    /// 保持 `None`，仍由控制器 EN 通道或人工复位。速率、超时与主机时序取
+    /// [`F101Options::default`]；调用方可继续用 builder 覆盖。
     pub fn f101_options(&self, port: &str) -> F101Options {
         F101Options {
             port: port.trim().to_string(),
             control_port: self.control_port.clone(),
+            rts_reset: self.rts_reset.then(|| Duration::from_millis(self.rts_reset_ms)),
             en_channel: self.en_channel,
             fel_channel: self.fel_channel,
             fel_device: Some(self.fel_device.clone()),
@@ -72,7 +79,8 @@ impl ResetArgs {
         }
     }
 
-    /// `flash bootloader` 只走 USB FEL，不需要目标 UART。
+    /// `flash bootloader` 只走 USB FEL，不需要目标 UART；RTS 进不了 FEL，由 CLI 在
+    /// 打开任何硬件前明确拒绝。
     pub fn f101_bootloader_options(&self) -> F101Options {
         self.f101_options("")
     }
@@ -178,6 +186,34 @@ mod tests {
         assert_eq!(config.port, "COM36");
         assert_eq!(config.channels.en, 1);
         assert_eq!(config.channels.fel, 2);
+    }
+
+    /// `--rts-reset`/`--rts-reset-ms` 必须进入 F101Options：脉宽就是 CLI 给的毫秒数。
+    #[test]
+    fn f101_rts_reset_reaches_options() {
+        let cmd = parse(&["--rts-reset", "--rts-reset-ms", "250"]).unwrap();
+        let options = cmd.reset.f101_options("COM38");
+        assert_eq!(options.rts_reset, Some(std::time::Duration::from_millis(250)));
+        let config = options.validate().expect("只配 RTS 复位是合法 F101 选项");
+        assert_eq!(config.rts_reset, Some(std::time::Duration::from_millis(250)));
+    }
+
+    /// 未设置 `--rts-reset` 时映射 None：控制器/人工复位的老行为不变。
+    #[test]
+    fn f101_rts_reset_unset_maps_to_none() {
+        assert_eq!(ResetArgs::default().f101_options("COM38").rts_reset, None);
+        let cmd = parse(&[]).unwrap();
+        assert_eq!(cmd.reset.f101_options("COM38").rts_reset, None);
+        assert_eq!(cmd.reset.f101_bootloader_options().rts_reset, None);
+    }
+
+    /// RTS 与控制器互斥：CLI 映射必须把两个参数送到底层 guard（不碰硬件）。
+    #[test]
+    fn f101_rts_and_controller_are_rejected_before_hardware() {
+        let cmd = parse(&["--rts-reset", "--control-port", "COM15"]).unwrap();
+        let error = cmd.reset.f101_options("COM38").validate().unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("不能同时"), "{error}");
     }
 
     /// 通道相同、非法选择器都在校验阶段报错（不碰硬件）。
