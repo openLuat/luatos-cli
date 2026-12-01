@@ -1,5 +1,7 @@
 use std::fs;
 
+use anyhow::Context;
+
 use crate::{event, OutputFormat};
 
 pub fn cmd_project_new(dir: &str, name: &str, chip: &str, format: &OutputFormat) -> anyhow::Result<()> {
@@ -386,7 +388,14 @@ pub fn cmd_project_analyze(dir: &str, soc_override: Option<&str>, format: &Outpu
         None // can't build a complete image with broken files
     };
 
-    let partition_size: Option<usize> = soc_info.as_ref().map(|i| i.script_size());
+    let partition_size = match soc_info.as_ref() {
+        Some(info) if info.family() == luatos_soc::ChipFamily::Esp32c3 => {
+            let path = soc_path_resolved.as_deref().context("缺少 ESP32-C3 SOC 路径")?;
+            Some(luatos_flash::esp32c3::script_partition(&path.to_string_lossy())?.1)
+        }
+        Some(info) => Some(info.script_size()),
+        None => None,
+    };
 
     // ── 5. Output ────────────────────────────────────────────────────────────
     let unreachable_names: Vec<&String> = files.keys().filter(|n| !dep_graph.reachable.contains(*n)).collect();

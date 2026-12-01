@@ -382,7 +382,13 @@ pub fn cmd_trun_run(args: &TrunRunArgs, format: &OutputFormat) -> Result<Verdict
     // 5. 阶段：build（自动把 ctx.json 烧入 script.bin；全程内存）
     let start = Instant::now();
     let script_bin = build_testcase_script_image(args, &resolved, &soc_info, &extra_entries)?;
-    luatos_flash::script::validate_script_image_for_family(soc_info.family(), &soc_info, script_bin.len()).context("script.bin 超过脚本分区容量")?;
+    let family = soc_info.family();
+    if family == ChipFamily::Esp32c3 {
+        let (_, capacity) = luatos_flash::esp32c3::script_partition(&args.soc)?;
+        luatos_flash::ensure_image_fits(script_bin.len(), capacity as u64, luatos_flash::script::script_write_alignment(family))?;
+    } else {
+        luatos_flash::script::validate_script_image_for_family(family, &soc_info, script_bin.len()).context("script.bin 超过脚本分区容量")?;
+    }
     let script_bin_path = write_script_bin(&script_bin, args.keep_soc.as_deref())?;
     phase_durations.insert(Phase::Build.as_str().to_string(), start.elapsed().as_millis() as u64);
 

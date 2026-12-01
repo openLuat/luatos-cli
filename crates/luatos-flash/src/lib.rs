@@ -7,6 +7,7 @@
 //   - RDA8910 (Air724UG/UIS8910DM): FDL1/FDL2 staged download protocol
 //   - D126: ArtInChip AIC upgrade protocol over USB Bulk-Only Transport
 //   - Air6201: external SPI flash UART protocol
+//   - ESP32-C3: native serial ROM loader
 //
 // `raw` 不实现任何协议，它是「任意 Flash 地址读写」的抽象层，
 // 由上面各芯片模块提供具体实现。
@@ -18,6 +19,7 @@ pub mod ccm4211_storage;
 pub mod d126;
 pub mod device;
 pub mod ec718;
+pub mod esp32c3;
 pub mod raw;
 pub mod rda8910;
 pub mod script;
@@ -106,7 +108,8 @@ pub fn ensure_image_fits(image_len: usize, capacity: u64, alignment: usize) -> a
 /// 在访问设备前校验最终脚本镜像及其对齐后的写入长度。
 /// 容量必须由 SOC 明确声明，不能用默认容量推测可写范围。
 pub fn validate_script_image(info: &luatos_soc::SocInfo, image_len: usize, alignment: usize) -> anyhow::Result<()> {
-    use anyhow::Context;
+    use anyhow::{ensure, Context};
+    ensure!(info.family() != luatos_soc::ChipFamily::Esp32c3, "ESP32-C3 脚本分区容量需从 SOC 内的 ESP-IDF 分区表读取");
     let capacity_kb = info
         .rom
         .fs

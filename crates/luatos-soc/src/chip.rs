@@ -10,6 +10,7 @@ pub enum ChipFamily {
     Rda8910, // Air724UG / UIS8910DM
     Air6201, // 外置 SPI Flash
     D126,    // Air8609W / ArtInChip
+    Esp32c3, // Espressif ESP32-C3
     Unknown, // 未识别
 }
 
@@ -25,6 +26,7 @@ impl ChipFamily {
             "uis8910" | "rda8910" | "air724ug" | "8910dm" => ChipFamily::Rda8910,
             "air6201" => ChipFamily::Air6201,
             "d126" | "d126fcr" | "artinchip" => ChipFamily::D126,
+            "esp32c3" | "esp32-c3" => ChipFamily::Esp32c3,
             _ => ChipFamily::Unknown,
         }
     }
@@ -49,6 +51,7 @@ impl ChipFamily {
             ChipFamily::Rda8910 => "rda8910",
             ChipFamily::Air6201 => "air6201",
             ChipFamily::D126 => "d126",
+            ChipFamily::Esp32c3 => "esp32c3",
             ChipFamily::Unknown => "unknown",
         }
     }
@@ -100,6 +103,9 @@ mod tests {
         assert_eq!(ChipFamily::from_chip_type("d126"), ChipFamily::D126);
         assert_eq!(ChipFamily::from_chip_type("D126FCR"), ChipFamily::D126);
         assert_eq!(ChipFamily::from_chip_type("artinchip"), ChipFamily::D126);
+        assert_eq!(ChipFamily::from_chip_type("esp32c3"), ChipFamily::Esp32c3);
+        assert_eq!(ChipFamily::from_chip_type("ESP32-C3"), ChipFamily::Esp32c3);
+        assert_eq!(ChipFamily::from_chip_type("esp32"), ChipFamily::Unknown);
     }
 
     /// 大小写不敏感。

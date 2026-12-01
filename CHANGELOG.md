@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### 新增
+
+- ESP32-C3 支持 `flash run`、`flash script` 和 `flash test`。直接读取 `luatos-soc-esp32` 生成的 `.soc`，可烧录包内镜像、用 Lua 目录覆盖脚本，或单独写入现成的 LuaDB 镜像。
+- 通过原生 Rust 实现 ESP32-C3 ROM 串口协议，支持 UART 桥接和内置 USB Serial/JTAG。烧录前校验包内布局，写入后比对设备端 MD5，单独更新脚本时先校验板上分区表。使用方法见 [ESP32-C3 烧录](docs/esp32c3-flash-protocol.md)。
+
 ## [1.12.0] - 2026-11-16
 
 ### 迁移

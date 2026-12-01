@@ -27,6 +27,7 @@ pub struct SocChip {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocRom {
+    #[serde(alias = "app_file")]
     pub file: String,
     pub fs: Option<SocFs>,
     #[serde(rename = "version-bsp")]
@@ -151,15 +152,36 @@ pub struct SocScript {
     pub file: String,
     pub lua: Option<String>,
     pub bitw: Option<u32>,
-    #[serde(rename = "use-luac")]
+    #[serde(rename = "use-luac", default, deserialize_with = "deserialize_bool_flex")]
     pub use_luac: Option<bool>,
-    #[serde(rename = "use-debug")]
+    #[serde(rename = "use-debug", default, deserialize_with = "deserialize_bool_flex")]
     pub use_debug: Option<bool>,
+}
+
+// ESP32 BSP manifests encode these flags as strings.
+fn deserialize_bool_flex<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolValue {
+        Bool(bool),
+        Text(String),
+    }
+
+    match Option::<BoolValue>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(BoolValue::Bool(value)) => Ok(Some(value)),
+        Some(BoolValue::Text(value)) => value.parse().map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SocDownload {
+    #[serde(alias = "bootloader_offset")]
     pub bl_addr: Option<String>,
+    #[serde(alias = "script_offset")]
     pub script_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub res_addr: Option<String>,
@@ -171,6 +193,7 @@ pub struct SocDownload {
     pub script1_addr: Option<String>,
     // XT804 (Air6208) specific fields
     pub core_addr: Option<String>,
+    #[serde(alias = "app_offset")]
     pub app_addr: Option<String>,
     pub ota_addr: Option<String>,
     pub run_addr: Option<String>,
@@ -180,6 +203,7 @@ pub struct SocDownload {
     pub fskv_addr: Option<String>,
     pub nvm_addr: Option<String>,
     // EC718 specific fields
+    #[serde(alias = "partition_table_offset")]
     pub partition_addr: Option<String>,
     pub extra_param: Option<String>,
 }
@@ -200,7 +224,8 @@ impl SocInfo {
     /// Get the flash baud rate from download.force_br.
     /// Air6208 uses "2M" shorthand; Air8101 uses "2000000".
     pub fn flash_baud_rate(&self) -> u32 {
-        self.download.force_br.as_deref().and_then(parse_baud_rate).unwrap_or(2_000_000)
+        let default = if self.family() == ChipFamily::Esp32c3 { 460_800 } else { 2_000_000 };
+        self.download.force_br.as_deref().and_then(parse_baud_rate).unwrap_or(default)
     }
 
     /// Whether script partition uses BK CRC16 framing.
@@ -213,8 +238,11 @@ impl SocInfo {
         parse_addr(self.download.script_addr.as_deref().unwrap_or("0x200000")).unwrap_or(0x200000) as u32
     }
 
-    /// Get the script partition size in bytes.
+    /// Get the script partition size in bytes, or zero if it requires the ESP-IDF partition table.
     pub fn script_size(&self) -> usize {
+        if self.family() == ChipFamily::Esp32c3 {
+            return 0;
+        }
         self.rom.fs.as_ref().and_then(|fs| fs.script.as_ref()).and_then(|s| s.size).unwrap_or(512) as usize * 1024
     }
 
@@ -222,7 +250,8 @@ impl SocInfo {
     pub fn filesystem_partition(&self) -> Option<(u32, usize)> {
         let fs = self.rom.fs.as_ref()?.filesystem.as_ref()?;
         let offset = parse_addr(fs.offset.as_deref()?)? as u32;
-        let size = fs.size? as usize * 1024;
+        let size = usize::try_from(fs.size?).ok()?;
+        let size = if self.family() == ChipFamily::Esp32c3 { size } else { size.checked_mul(1024)? };
         Some((offset, size))
     }
 
@@ -368,6 +397,38 @@ pub fn parse_baud_rate(s: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_esp32c3_bsp_manifest() {
+        let info: SocInfo = serde_json::from_str(
+            r#"{
+                "chip": {"type": "esp32c3"},
+                "rom": {
+                    "app_file": "LuatOS.bin",
+                    "fs": {
+                        "script": {"name": "script.bin", "offset": "0x200000", "size": 243, "type": "luadb"},
+                        "filesystem": {"offset": "0x300000", "size": 983040, "type": "spiffs"}
+                    }
+                },
+                "script": {"file": "script.bin", "lua": "5.3", "bitw": 32, "use-luac": "true", "use-debug": "false"},
+                "download": {"bootloader_offset": "0x0", "partition_table_offset": "0x8000", "app_offset": "0x10000", "script_offset": "0x200000"}
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(info.family(), ChipFamily::Esp32c3);
+        assert_eq!(info.rom.file, "LuatOS.bin");
+        assert_eq!(info.bl_addr(), Some(0));
+        assert_eq!(info.app_addr(), Some(0x10000));
+        assert_eq!(info.script_addr(), 0x200000);
+        assert_eq!(info.script_size(), 0);
+        assert_eq!(info.filesystem_partition(), Some((0x300000, 0xf0000)));
+        assert_eq!(info.flash_baud_rate(), 460_800);
+        assert_eq!(info.log_baud_rate(), 921_600);
+        assert_eq!(info.script_bitw(), 32);
+        assert!(info.script_use_luac());
+        assert!(info.script_strip_debug());
+    }
 
     #[test]
     fn parse_hex_addr() {

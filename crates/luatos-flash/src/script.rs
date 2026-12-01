@@ -19,7 +19,7 @@ use luatos_soc::{ChipFamily, SocInfo};
 /// 其余芯片按字节写入。
 pub fn script_write_alignment(family: ChipFamily) -> usize {
     match family {
-        ChipFamily::Bk72xx => 4096,
+        ChipFamily::Bk72xx | ChipFamily::Esp32c3 => 4096,
         ChipFamily::Xt804 => 1024,
         _ => 1,
     }
@@ -39,7 +39,7 @@ pub fn build_script_image(family: ChipFamily, script_dirs: &[&Path], info: &SocI
     match family {
         ChipFamily::Bk72xx => crate::bk7258::build_script_image(script_dirs, info, Some(luac_debug), extra_entries, force_bk_crc),
         ChipFamily::Xt804 => crate::xt804::build_script_image_from_dirs(script_dirs, info, Some(luac_debug), extra_entries),
-        ChipFamily::Ccm4211 | ChipFamily::Ec718 | ChipFamily::Rda8910 => {
+        ChipFamily::Ccm4211 | ChipFamily::Ec718 | ChipFamily::Rda8910 | ChipFamily::Esp32c3 => {
             luatos_luadb::build::build_script_image_with_entries(script_dirs, extra_entries, info.script_use_luac(), info.script_bitw(), info.use_bkcrc(), luac_debug)
         }
         ChipFamily::D126 => bail!("Air8609W 脚本镜像需要以 .soc 内的 script.bin 为基准合并 corelib，请使用 merge_d126_scripts"),

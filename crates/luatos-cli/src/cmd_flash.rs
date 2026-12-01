@@ -21,7 +21,9 @@ fn build_script_overlay(script_folders: Option<&[String]>, info: &luatos_soc::So
     let folder_paths: Vec<std::path::PathBuf> = folders.iter().map(std::path::PathBuf::from).collect();
     let path_refs: Vec<&std::path::Path> = folder_paths.iter().map(|p| p.as_path()).collect();
     let script_data = luatos_flash::script::build_script_image(family, &path_refs, info, luac_debug, &[], false)?;
-    luatos_flash::script::validate_script_image_for_family(family, info, script_data.len())?;
+    if family != ChipFamily::Esp32c3 {
+        luatos_flash::script::validate_script_image_for_family(family, info, script_data.len())?;
+    }
     Ok(Some(script_data))
 }
 
@@ -129,12 +131,16 @@ pub(crate) fn tail_log_after_flash(soc: &str, port: &str, timeout_secs: u64, for
     Ok(())
 }
 
+fn esp32c3_port(port: &str) -> anyhow::Result<&str> {
+    luatos_flash::device::normalize_serial_port(Some(port)).context("ESP32-C3 烧录需要通过 --port 指定串口（如 COM6 或 /dev/ttyACM0）")
+}
+
 /// cmd_flash_run / cmd_flash_partition 支持刷机的芯片族（作为分发 match 的前置校验）。
 /// 每个已知芯片族都必须在此有明确归属，避免新增族时静默落入 Unsupported 分支。
 fn family_flash_supported(family: ChipFamily) -> bool {
     matches!(
         family,
-        ChipFamily::Bk72xx | ChipFamily::Xt804 | ChipFamily::Ccm4211 | ChipFamily::Ec718 | ChipFamily::Rda8910
+        ChipFamily::Bk72xx | ChipFamily::Xt804 | ChipFamily::Ccm4211 | ChipFamily::Ec718 | ChipFamily::Rda8910 | ChipFamily::Esp32c3
     )
 }
 
@@ -178,11 +184,16 @@ pub fn cmd_flash_run(
     }
     if !family_flash_supported(family) {
         anyhow::bail!(
-            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910",
+            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910, d126, esp32c3",
             info.chip.chip_type
         );
     }
-    anyhow::ensure!(!port.is_empty(), "请通过 --port 指定串口（如 COM6）");
+    let port = if family == ChipFamily::Esp32c3 {
+        esp32c3_port(port)?
+    } else {
+        anyhow::ensure!(!port.is_empty(), "请通过 --port 指定串口（如 COM6）");
+        port
+    };
 
     let overlay = build_script_overlay(script_folders, &info, family, luac_debug)?;
     cmd_flash_run_with_script(soc, port, baud, overlay.as_deref(), step, format, reset, tail_log_secs)
@@ -343,15 +354,22 @@ pub fn cmd_flash_run_with_script(
     }
     if !family_flash_supported(family) {
         anyhow::bail!(
-            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910",
+            "Unsupported chip type: {}. Supported: bk72xx, air6208, air101, air1601, air1602, air1603, air1604, ec7xx, uis8910, d126, esp32c3",
             info.chip.chip_type
         );
     }
 
+    let port = if family == ChipFamily::Esp32c3 {
+        anyhow::ensure!(!reset.rts_reset, "ESP32-C3 由烧录协议控制复位，无需 --rts-reset");
+        esp32c3_port(port)?
+    } else {
+        port
+    };
+
     if script_overlay.is_some() {
         event::emit_message(format, "flash.run", MessageLevel::Info, "Applying script overlay...")?;
     }
-    if let Some(overlay) = script_overlay {
+    if let Some(overlay) = script_overlay.filter(|_| family != ChipFamily::Esp32c3) {
         // 全量刷机前校验；XT804 必须在擦除固件前发现脚本超限。
         luatos_flash::script::validate_script_image_for_family(family, &info, overlay.len())?;
     }
@@ -431,6 +449,13 @@ pub fn cmd_flash_run_with_script(
                 OutputFormat::Json | OutputFormat::Jsonl => event::emit_result(format, "flash.run", "ok", serde_json::json!({ "chip": family.name() }))?,
             }
         }
+        ChipFamily::Esp32c3 => {
+            luatos_flash::esp32c3::flash_esp32c3_with_overlay(soc, script_overlay, port, baud.unwrap_or_else(|| info.flash_baud_rate()), cancel, &on_progress)?;
+            match format {
+                OutputFormat::Text => println!("ESP32-C3 烧录完成。"),
+                OutputFormat::Json | OutputFormat::Jsonl => event::emit_result(format, "flash.run", "ok", serde_json::json!({ "chip": family.name() }))?,
+            }
+        }
         // family_flash_supported 已在上方校验，其余族不可能到达这里
         ChipFamily::Unknown | ChipFamily::Air6201 | ChipFamily::D126 => unreachable!("family_flash_supported 已校验芯片族"),
     }
@@ -505,12 +530,19 @@ pub fn cmd_flash_partition(
         return flash_d126_scripts_from_soc(soc, &info, port, script_folders, luac_debug, &on_progress, cancel);
     }
     if op == "script" {
-        let folders = script_folders.context("script folder required")?;
-        let overlay = build_script_overlay(Some(folders), &info, family, luac_debug)?.context("script folder required")?;
+        let script = if family == ChipFamily::Esp32c3 && script_folders.is_none_or(|folders| folders.is_empty()) {
+            let mut archive = luatos_soc::SocArchive::open(soc)?;
+            archive.read(&info.script.file).with_context(|| format!(".soc 中找不到脚本镜像 {}", info.script.file))?
+        } else {
+            build_script_overlay(script_folders, &info, family, luac_debug)?.context("script folder required")?
+        };
         if family == ChipFamily::Xt804 {
             reset.execute(port)?;
         }
-        cmd_flash_script_data(soc, port, &overlay, &on_progress, cancel)?;
+        if family == ChipFamily::Esp32c3 {
+            anyhow::ensure!(!reset.rts_reset, "ESP32-C3 由烧录协议控制复位，无需 --rts-reset");
+        }
+        cmd_flash_script_data(soc, port, &script, &on_progress, cancel)?;
     } else {
         match family {
             ChipFamily::Bk72xx => match op {
@@ -595,6 +627,7 @@ pub fn cmd_flash_partition(
                 }
                 _ => anyhow::bail!("Air8609W 不支持 '{op}'"),
             },
+            ChipFamily::Esp32c3 => anyhow::bail!("ESP32-C3 不支持 '{op}'"),
             ChipFamily::Unknown | ChipFamily::Air6201 => {
                 anyhow::bail!("Unsupported chip type: {}", info.chip.chip_type);
             }
@@ -927,6 +960,7 @@ pub fn cmd_flash_test(
     let info = luatos_soc::read_soc_info(soc)?;
     let chip = info.chip.chip_type.clone();
     let family = info.family();
+    let port = if family == ChipFamily::Esp32c3 { esp32c3_port(port)? } else { port };
     let (_, _, log_br) = cmd_log::resolve_log_mode(chip.as_str(), info.log_baud_rate());
     let overlay = build_script_overlay(script_folders, &info, family, luac_debug)?;
     if overlay.is_some() {
@@ -953,6 +987,10 @@ pub fn cmd_flash_test(
             let on_progress2 = make_progress_callback(format, "flash.test", step);
             let boot_port = luatos_flash::ec718::auto_enter_boot_mode(Some(port), &on_progress2)?;
             luatos_flash::ec718::flash_ec718(soc, &boot_port, &on_progress2, cancel.clone(), overlay.as_deref())?;
+            Vec::new()
+        }
+        ChipFamily::Esp32c3 => {
+            luatos_flash::esp32c3::flash_esp32c3_with_overlay(soc, overlay.as_deref(), port, baud.unwrap_or_else(|| info.flash_baud_rate()), cancel.clone(), &on_progress)?;
             Vec::new()
         }
         ChipFamily::D126 => {
@@ -1252,6 +1290,9 @@ pub(crate) fn cmd_flash_script_data(
         luatos_flash::script::validate_script_image_for_family(family, &info, script_data.len())?;
         return flash_d126_partition_bytes(soc, "scripts", script_data, port, on_progress, cancel);
     }
+    if family == ChipFamily::Esp32c3 {
+        return luatos_flash::esp32c3::flash_script_data(soc, script_data, esp32c3_port(port)?, info.flash_baud_rate(), cancel, on_progress);
+    }
     if !family_flash_supported(family) {
         anyhow::bail!(
             "--bin script flash not supported for chip '{}'. Use 'flash script' with --script folders instead.",
@@ -1279,7 +1320,7 @@ pub(crate) fn cmd_flash_script_data(
             let boot_port = luatos_flash::rda8910::auto_enter_boot_mode(Some(port), on_progress)?;
             luatos_flash::rda8910::flash_script_rda8910(soc, &boot_port, script_data, on_progress, cancel)?;
         }
-        ChipFamily::D126 | ChipFamily::Unknown | ChipFamily::Air6201 => {
+        ChipFamily::D126 | ChipFamily::Esp32c3 | ChipFamily::Unknown | ChipFamily::Air6201 => {
             anyhow::bail!(
                 "--bin script flash not supported for chip '{}'. Use 'flash run' or the SDK's upgcmd instead.",
                 info.chip.chip_type
@@ -1472,6 +1513,7 @@ mod tests {
         assert!(family_flash_supported(ChipFamily::Ccm4211));
         assert!(family_flash_supported(ChipFamily::Ec718));
         assert!(family_flash_supported(ChipFamily::Rda8910));
+        assert!(family_flash_supported(ChipFamily::Esp32c3));
         assert!(!family_flash_supported(ChipFamily::Air6201));
         assert!(!family_flash_supported(ChipFamily::Unknown));
     }
@@ -1545,6 +1587,10 @@ pub fn cmd_flash_storage(
     let info = luatos_soc::read_soc_info(soc)?;
     let family = info.family();
     anyhow::ensure!(family != ChipFamily::D126, "Air8609W 暂不支持文件系统/FSKV 操作（--fs-mode / --fs-dir / --clear-kv）");
+    anyhow::ensure!(
+        family != ChipFamily::Esp32c3,
+        "ESP32-C3 暂不支持文件系统/FSKV 组合烧录选项（--fs-mode / --fs-dir / --clear-kv）"
+    );
     let command = if full { "flash.run" } else { "flash.script" };
     event::emit_message(format, command, MessageLevel::Info, "Preparing filesystem and validating partitions...")?;
     anyhow::ensure!(bin.is_none() || folders.is_none(), "--bin cannot be combined with --script");
