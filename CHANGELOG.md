@@ -6,6 +6,10 @@ All notable changes to this project will be documented in this file.
 
 ### 新增
 
+#### Air8101 备份
+
+- Air8101 的 `flash dump --baud` 可指定读回波特率；Windows CH340 默认保持 115200，显式提速仍使用最多 255 字节的小包。备份在确认切速后才开始读取，并保留 Flash 写保护。
+
 #### ESP32-C3 / ESP32-S3 烧录
 
 - ESP32-C3 和 ESP32-S3 支持 `flash run`、`flash script` 和 `flash test`。直接读取 `luatos-soc-esp32` 生成的 `.soc`，可烧录包内镜像、用 Lua 目录覆盖脚本，或单独写入现成的 LuaDB 镜像。

@@ -952,9 +952,20 @@ fn resolve_dump_chip(family: ChipFamily, chip_type: &str) -> anyhow::Result<luat
 /// 读回任意 Flash 地址区间（`flash dump`）。
 /// `flash dump` 统一入口：D126 按分区读，其余芯片按地址读。
 #[allow(clippy::too_many_arguments)]
-pub fn cmd_flash_dump(soc: &str, port: &str, addr: Option<&str>, len: Option<&str>, partition: Option<&str>, output: &str, step: u8, format: &OutputFormat) -> anyhow::Result<()> {
+pub fn cmd_flash_dump(
+    soc: &str,
+    port: &str,
+    baud: Option<u32>,
+    addr: Option<&str>,
+    len: Option<&str>,
+    partition: Option<&str>,
+    output: &str,
+    step: u8,
+    format: &OutputFormat,
+) -> anyhow::Result<()> {
     let info = luatos_soc::read_soc_info(soc)?;
     if info.family() == ChipFamily::D126 {
+        anyhow::ensure!(baud.is_none(), "Air8609W 使用 USB 分区读回，不支持 --baud");
         let partition = partition.context("Air8609W 需要 --partition <name>")?;
         anyhow::ensure!(addr.is_none() && len.is_none(), "Air8609W 不支持 --addr/--len，请使用 --partition");
         return dump_d126_partition(soc, port, partition, output, step, format);
@@ -963,7 +974,7 @@ pub fn cmd_flash_dump(soc: &str, port: &str, addr: Option<&str>, len: Option<&st
     anyhow::ensure!(partition.is_none(), "--partition 仅用于 Air8609W");
     let addr = addr.context("缺少 --addr")?;
     let len = len.context("缺少 --len")?;
-    cmd_flash_raw_dump(soc, port, addr, len, output, step, format)
+    cmd_flash_raw_dump(&info, port, baud, addr, len, output, step, format)
 }
 
 /// D126 分区读回（MTD 分区表 + READ_FWC_DATA）。
@@ -1002,7 +1013,8 @@ fn dump_d126_partition(soc: &str, port: &str, partition: &str, output: &str, ste
     Ok(())
 }
 
-pub fn cmd_flash_raw_dump(soc: &str, port: &str, addr: &str, len: &str, output: &str, step: u8, format: &OutputFormat) -> anyhow::Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn cmd_flash_raw_dump(info: &luatos_soc::SocInfo, port: &str, baud: Option<u32>, addr: &str, len: &str, output: &str, step: u8, format: &OutputFormat) -> anyhow::Result<()> {
     use luatos_flash::raw;
 
     let command = "flash.raw-dump".to_string();
@@ -1014,15 +1026,14 @@ pub fn cmd_flash_raw_dump(soc: &str, port: &str, addr: &str, len: &str, output: 
     anyhow::ensure!(len > 0, "--len 必须大于 0");
     anyhow::ensure!(len <= 64 * 1024 * 1024, "--len 超过 64MiB 上限，请分多次导出");
 
-    let info = luatos_soc::read_soc_info(soc)?;
     let chip = resolve_dump_chip(info.family(), &info.chip.chip_type)?;
 
     let on_progress = make_progress_callback(format, command.clone(), step);
     on_progress(&luatos_flash::FlashProgress::info("RawDump", 10.0, &format!("读回 0x{addr:08x} 共 {len} 字节")).with_region("raw"));
 
-    // dump 是只读操作，不触碰受保护区间，因此不需要 --force
-    let mut dev = raw::open(chip, port, soc, cancel, on_progress)?;
-    let data = dev.read(addr, len)?;
+    // 只读会话保留设备的写保护，读回受保护区间无需 --force。
+    let baud = baud.map_or_else(|| raw::DumpBaud::FromSoc(info.flash_baud_rate()), raw::DumpBaud::Explicit);
+    let data = raw::dump(chip, port, baud, addr, len, &cancel, &on_progress)?;
 
     std::fs::write(output, &data).with_context(|| format!("无法写入输出文件: {output}"))?;
     let digest = luatos_flash::md5_hex(&data);
@@ -1927,7 +1938,7 @@ mod tests {
         assert!(error.contains("'flash test' 本次不支持"), "{error}");
         assert!(!error.contains("merge_f101_scripts"), "{error}");
 
-        let error = cmd_flash_dump(soc, "PR_TEST_NO_SERIAL_PORT", Some("0x0"), Some("16"), None, "out.bin", 10, &OutputFormat::Text).unwrap_err();
+        let error = cmd_flash_dump(soc, "PR_TEST_NO_SERIAL_PORT", None, Some("0x0"), Some("16"), None, "out.bin", 10, &OutputFormat::Text).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains("F101 暂不支持 flash dump"), "{error}");
 
