@@ -247,8 +247,8 @@ fn parse_partitions(data: &[u8], table_offset: u32) -> Result<Vec<Partition>> {
     let first_partition = table_offset.checked_add(SECTOR_SIZE).context("ESP32 分区表偏移溢出")?;
     let mut partitions = Vec::<Partition>::new();
     let mut checked_md5 = false;
-    for (index, raw) in data.chunks_exact(ENTRY_SIZE).enumerate() {
-        if raw == [0xff; ENTRY_SIZE] {
+    for (index, raw) in data.as_chunks::<ENTRY_SIZE>().0.iter().enumerate() {
+        if *raw == [0xff; ENTRY_SIZE] {
             ensure!(!partitions.is_empty(), "ESP32 分区表为空");
             return Ok(partitions);
         }

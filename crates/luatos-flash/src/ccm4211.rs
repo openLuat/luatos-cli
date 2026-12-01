@@ -2049,7 +2049,6 @@ fn storage_payload<'a>(partition: &crate::ccm4211_storage::Partition, image: Opt
 }
 
 #[cfg(test)]
-
 fn clear_partition_with(
     partition: &crate::ccm4211_storage::Partition,
     erase_block: usize,
