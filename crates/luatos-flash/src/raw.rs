@@ -335,6 +335,27 @@ pub fn open(chip: RawChip, port: &str, soc: &str, cancel: Arc<AtomicBool>, on_pr
     }
 }
 
+/// 兼容模式只覆盖 SOC 默认速率，不覆盖调用者显式指定的速率。
+#[derive(Clone, Copy)]
+pub enum DumpBaud {
+    FromSoc(u32),
+    Explicit(u32),
+}
+
+impl From<u32> for DumpBaud {
+    fn from(baud: u32) -> Self {
+        Self::FromSoc(baud)
+    }
+}
+
+/// 只读备份。不复用为擦写准备的 `open()`，以保留设备的 Flash 写保护。
+pub fn dump(chip: RawChip, port: &str, baud: impl Into<DumpBaud>, addr: u32, len: u64, cancel: &AtomicBool, on_progress: &ProgressCallback) -> Result<Vec<u8>> {
+    match chip {
+        RawChip::Bk7258 => crate::bk7258::dump_flash(port, baud.into(), addr, len, cancel, on_progress),
+        RawChip::Ccm4211 | RawChip::Xt804 => bail!("{} 不支持 Flash 读回", chip.name()),
+    }
+}
+
 /// 共享驱动：校验 → 擦除 → 写入 → 校验 → 复位。
 ///
 /// 护栏（对齐检查、危险区间、越界检查）集中在这里，芯片实现只管发协议帧。

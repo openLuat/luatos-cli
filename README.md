@@ -14,7 +14,7 @@ LuatOS 命令行工具集（纯 Rust）——刷机、日志、项目管理、�
 - **F101S3 / F101S4 刷机（101 分区固件包）**：USB 原生 FEL（`1F3A:EFE8`，帧格式与 SPI helper 对齐 xfel v1.4.0，MIT）**只**给 F101S3 刷 Bootloader，其余分区全部走 115200 串口加载器（COBS + CRC32 帧，可切 1/2/6 Mbps、按设备能力用 deflate）；升级按能力位决策，只有握手失败或缺少必需能力才回退 FEL 修引导（仅 S3），不按 hash 猜版本。S3/S4 共用同一份 Bootloader，完整 `flash run` 统一只写 `app → script`、只要求分区读写（`PARTITION`），不要求也不写 `res`；当前 SDK 的三镜像 S3 包（`reserved` 代替原 res）可直接 Run，旧版 S3 包里的 `res` 仍可解析但 Run 忽略它。只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写 `res`（旧版 S3 包）才要求维护写（`MAINTENANCE`）；CLI 没有写 `res` 的命令入口，也不会更新/补写旧版包的 `res`，`flash flash-res` 仍不支持。F101S4（`format=f101s4-partitioned-soc-v1`）没有 `res`，也不支持 `flash bootloader`、USB FEL 恢复和 32 MiB PSRAM 初始化，要求设备预先安装兼容 Bootloader；握手失败或能力不足直接报错，绝不自动刷 Bootloader（低层 FEL 入口同样拒绝 S4）。app 用 8/16 字节 `BEGIN`，其它分区用 20 字节分区形式，kv/littlefs 可独立擦除。`--script <目录>` 是完整替换：只从该目录构建脚本镜像（目录里的 `.lua` 编译为 64 位 luac，`--luac-debug` 生效；不读取、不合并包内 `script.bin`，也不对文件名做白名单）；不带 `--script` 时原样写包内 `script.bin`。设备每成功 `COMMIT` 一个分区就进入 `COMMITTED`（除 `RESET` 外命令都 `BAD_SEQUENCE`，约 2 秒后自动启动），所以 `flash run` 每写一个分区都会重新打开串口、复位（RTS→RESET / 控制器 EN / 人工）、重新握手并切速，最后在同一个会话上取启动证据：启动行 `F101_CSDK_BOOT`/`F101_BOOT source=` 加就绪标记 `F101_CSDK_READY`/`F101_UART_READY`（当前 SDK 应用用 CSDK 标记，旧 S3 固件用旧标记，工具两代都认，`source=` 必须与包内 `source_id` 完全一致）；启动验证优先设备 `RESET`，否则按目标串口 RTS → 控制器 EN → 人工退让，`RESET` 失败时来源记为 `automatic`。把串口 **RTS 接 RESET（低有效，2026-12-01 COM38 实测确认）、DTR 不接**即可用 `--rts-reset` 在同一串口自动复位（默认脉宽 100 ms，`--rts-reset-ms` 可调），首次进入和每个分区 `COMMIT` 后的重连都执行；RTS 与 `--control-port` 互斥，`flash bootloader` 不接受 RTS（RTS 只能复位到 UART，进不了 FEL）。Bootloader 镜像还要先过宿主端 eGON 校验（长度/对齐/magic/长度字段/`JAL` 目标/BROM 校验和）才会进 USB。`flash script`/`flash-fs`/`clear-fs`/`clear-kv` 均已接入（`flash bootloader` 仅 S3）；无控制器时按提示人工复位/进入 FEL（进入 FEL 仅 S3），人工窗口默认 120 秒。`flash raw`/`dump`/`flash-res`/`test`、FOTA 与 `trun` 暂不支持
 - **ESP32-C3 / ESP32-S3 烧录**支持 `luatos-soc-esp32` 生成的 `.soc`，提供整包烧录、脚本覆盖和单独更新脚本分区。通过串口直接与芯片 ROM 通信，无需安装 ESP-IDF 或 esptool。
 - **任意地址刷机**：`flash raw` 绕过 `info.json` 分区定义，按 `--addr` 直接擦写 Flash（Air8101 / Air6208 / Air1601），适合单独补刷外置字库/TTS/fs 等分区表覆盖不到的资源。bootloader/core 默认受保护需 `--force`。校验能力因芯片而异：Air8101 读回逐字节比对、Air1601 用设备回读 MD5，Air6208(XT804) 无读回命令故不支持 `--verify`。擦除三颗都支持，粒度各异：Air8101 4K 精确、Air1601 256KB 向下对齐整块擦、Air6208(XT804) 走 ROM `QFlash 擦除 0x32` 的 Sector 模式，4KB 精确
-- **任意地址读回**：`flash dump` 把任意 Flash 区间导出到文件并打印 md5（仅 Air8101 支持）
+- **任意地址读回**：`flash dump` 把任意 Flash 区间导出到文件并打印 md5（仅 Air8101 支持）。Windows CH340 默认以 115200 小包读回，`--baud` 可单独指定速率。
 - **FOTA 打包**：支持 EC7xx 差分/脚本、CCM4211 全量/脚本、Air8101(BK72XX) 新格式全量/脚本、Air724UG(RDA8910) 差分/脚本；EC7xx 差分时若底层固件相同自动回落到脚本更新包（`--force-par` 可强制走差分）
 - **二级帮助入口**：`--help` 提示型号入口，`guide models` / `guide model --model <型号>` 直接给推荐命令
 - **刷机后继续监听**：`flash run --tail-log-secs <N>` 刷机后自动按型号波特率续接日志，减少开机日志丢失；EC718 / RDA8910 会等待运行模式 log 口重新枚举
@@ -145,8 +145,8 @@ luatos-cli flash run --soc helloworld_1.0.0_LuatOS-SoC_V1124_EC618_FULL.soc --po
 luatos-cli flash raw --soc firmware.soc --port COM10 \
   --addr 0x200000 --file font.bin --erase --verify
 
-# 读回任意 Flash 区间到文件（Air8101）
-luatos-cli flash dump --soc firmware.soc --port COM10 \
+# 读回任意 Flash 区间到文件（Air8101），可用 --baud 指定读回速率
+luatos-cli flash dump --soc firmware.soc --port COM10 --baud 460800 \
   --addr 0x40d000 --len 0x1000 -o dump.bin
 
 # 刷机后继续监听启动日志（30 秒）
@@ -323,7 +323,7 @@ luatos-cli doctor --help
 
 | 模组 | 芯片 | 刷机 | 脚本区 | 文件系统 | FSKV | FOTA | 日志 | 任意地址<br>`flash raw` | 闭环测试 | trun |
 |------|------|:----:|:------:|:--------:|:----:|:----:|:----:|:------:|:--------:|:--------:|
-| Air8101 | BK7258 (bk72xx) | ✅ | ✅ | ✅ | ✅ | ✅（新格式全量/脚本） | 文本/A5 + IP 抓包 | ✅（真校验 + 可读回） | ✅ | ✅ |
+| Air8101 | BK7258 (bk72xx) | ✅ | ✅ | ✅ | ✅ | ✅（新格式全量/脚本） | 文本/A5 + IP 抓包 | ✅（真校验 + 可指定读回速率） | ✅ | ✅ |
 | Air6208 | XT804 (air6208) | ✅ | ✅ | ✅ | ✅ | ✅（全量） | 二进制 | ✅（仅写，无擦除/校验/读回） | ✅ | ✅ |
 | Air101/103 | XT804 | ✅ | ✅ | — | — | ✅（全量） | 二进制 | ✅（仅写，无擦除/校验/读回） | ✅ | ✅ |
 | Air1601 / Air1602 / Air1603 / Air1604 | CCM4211 | ✅ | ✅ | ✅ | ✅ | ✅（全量/脚本） | 二进制 (`--probe`) + IP 抓包 | ✅（MD5 真校验，无读回） | ✅ | ✅ |

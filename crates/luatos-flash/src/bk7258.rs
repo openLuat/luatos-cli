@@ -16,29 +16,35 @@
 
 use anyhow::{bail, Context, Result};
 use luatos_soc::{parse_addr, SocInfo};
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::raw::DumpBaud;
 use crate::{FlashProgress, ProgressCallback};
 
 const SECTOR_SIZE: usize = 0x1000; // 4 KiB
 const SECTORS_PER_BLOCK: usize = 16; // 64 KiB / 4 KiB
+const LINK_CHECK_ACK: [u8; 8] = [0x04, 0x0E, 0x05, 0x01, 0xE0, 0xFC, 0x01, 0x00];
 
 // ─── Low-level serial helpers ─────────────────────────────────────────────────
 
 /// Read exactly `buf.len()` bytes within `timeout`.
-fn read_exact_timeout(port: &mut dyn serialport::SerialPort, buf: &mut [u8], timeout: Duration) -> Result<()> {
+fn read_exact_timeout(port: &mut (impl Read + ?Sized), buf: &mut [u8], timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let mut n = 0;
     while n < buf.len() {
         if Instant::now() > deadline {
-            bail!("Serial read timeout: got {}/{} bytes", n, buf.len());
+            return Err(io::Error::new(ErrorKind::TimedOut, format!("Serial read timeout: got {}/{} bytes", n, buf.len())).into());
         }
         match port.read(&mut buf[n..]) {
-            Ok(k) if k > 0 => n += k,
-            Ok(_) | Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(0) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            Err(e) => return Err(e).context("串口读取失败"),
         }
     }
     Ok(())
@@ -70,7 +76,7 @@ fn link_check_once(port: &mut dyn serialport::SerialPort) -> bool {
             _ => {}
         }
     }
-    n >= 8 && buf == [0x04, 0x0E, 0x05, 0x01, 0xE0, 0xFC, 0x01, 0x00]
+    n >= 8 && buf == LINK_CHECK_ACK
 }
 
 /// Toggle DTR+RTS to force device into ROM bootloader, then wait for LinkCheck ACK.
@@ -144,8 +150,19 @@ fn set_baud_rate(port: &mut dyn serialport::SerialPort, baud: u32, delay_ms: u64
     if read_exact_timeout(port, &mut buf, Duration::from_millis(600)).is_err() {
         return Ok(false);
     }
-    let ok = buf[..2] == [0x04, 0x0E] && buf[3..6] == [0x01, 0xE0, 0xFC] && buf[6] == 0x0F;
-    Ok(ok)
+    if buf[..2] != [0x04, 0x0E] || buf[3..7] != [0x01, 0xE0, 0xFC, 0x0F] {
+        return Ok(false);
+    }
+    match buf[2] {
+        5 => Ok(buf[7] == 0), // 仅返回状态的短应答
+        9 => {
+            // SDK cmd_set_br_handler 在新速率下回显波特率与延时；收齐后再发下一条命令。
+            let mut tail = [0u8; 4];
+            read_exact_timeout(port, &mut tail, Duration::from_millis(600))?;
+            Ok([buf[7], tail[0], tail[1], tail[2]] == baud.to_le_bytes() && tail[3] == d)
+        }
+        _ => Ok(false),
+    }
 }
 
 /// Read flash JEDEC ID (Manufacturer, Memory Type, Capacity).
@@ -298,82 +315,109 @@ fn check_crc(port: &mut dyn serialport::SerialPort, start_addr: u32, end_addr: u
 /// `FLASH_CMD_READ` 单次最大读取字节数（size 是 u8）。
 const FLASH_READ_MAX: usize = 255;
 
-/// 读取 flash 响应头（11 字节），校验魔数并返回 (len, status)。
-fn read_flash_rsp_hdr(buf: &[u8]) -> Result<(u16, u8)> {
-    if buf[0] != 0x04 || buf[1] != 0x0E || buf[2] != 0xFF || buf[3] != 0x01 || buf[4] != 0xE0 || buf[5] != 0xFC || buf[6] != 0xF4 {
-        bail!("Flash read: bad response header {:02x?}", &buf[..7]);
-    }
-    Ok((u16::from_le_bytes([buf[7], buf[8]]), buf[10]))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlashReadMode {
+    SectorFirst,
+    SmallPackets,
 }
 
-/// 发送一条 flash 命令并读取应答。
-///
-/// 先读固定 11 字节的应答头，**按头里的 LEN 字段精确计算剩余字节数**再读 body，
-/// 最后按 `CMD`/`status`/地址回显校验。分两段读而不是一次 `read_exact`，
-/// 是因为 4K 扇区应答有 4111 字节，单次突发在 2Mbps 下尾部容易丢字节
-/// （实测出现过 4109/4111），重试一次即可收敛。
-fn flash_cmd_exchange(port: &mut dyn serialport::SerialPort, tx: &[u8], expect_cmd: u8) -> Result<Vec<u8>> {
-    let mut last_err = None;
-    for attempt in 0..3 {
-        let _ = port.clear(serialport::ClearBuffer::Input);
-        port.write_all(tx)?;
-        port.flush()?;
+#[cfg(any(windows, test))]
+fn windows_dump_mode(port: &str, ports: &[serialport::SerialPortInfo]) -> FlashReadMode {
+    use serialport::SerialPortType;
 
-        let mut hdr = [0u8; 11];
-        if let Err(e) = read_exact_timeout(port, &mut hdr, Duration::from_secs(15)) {
-            last_err = Some(e);
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-        let (len, status) = match read_flash_rsp_hdr(&hdr) {
-            Ok(v) => v,
-            Err(e) => {
-                last_err = Some(e);
-                log::debug!("flash_cmd_exchange: 应答头异常 (attempt {}/3)", attempt + 1);
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-        };
-        if hdr[9] != expect_cmd {
-            last_err = Some(anyhow::anyhow!("Flash cmd 0x{:02X}: unexpected rsp cmd 0x{:02X}", expect_cmd, hdr[9]));
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-        if status != 0 {
-            bail!("Flash cmd 0x{expect_cmd:02X}: status={status} (len={len})");
-        }
-
-        // payload 长度 = LEN - 2（tx_rsp_for_flash_cmd_hdr 里 LEN = param_len + 2）
-        let payload_len = (len as usize).saturating_sub(2);
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            if let Err(e) = read_exact_timeout(port, &mut payload, Duration::from_secs(20)) {
-                last_err = Some(e);
-                std::thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-        }
-        return Ok(payload);
+    let name = port.strip_prefix(r"\\.\").or_else(|| port.strip_prefix(r"\\?\")).unwrap_or(port);
+    match ports.iter().find(|p| p.port_name.eq_ignore_ascii_case(name)).map(|p| &p.port_type) {
+        Some(SerialPortType::UsbPort(usb)) if (usb.vid, usb.pid) == (0x1a86, 0x7523) => FlashReadMode::SmallPackets,
+        // 枚举失败或端口身份未知时也用小包，避免漏识别 CH340 后静默走高速读取。
+        None | Some(SerialPortType::Unknown) => FlashReadMode::SmallPackets,
+        _ => FlashReadMode::SectorFirst,
     }
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Flash cmd 0x{expect_cmd:02X}: 交换失败")))
+}
+
+/// 成功应答的 LEN 必须等于本次请求的数据量 + 地址回显(4) + CMD/status(2)。
+fn read_flash_rsp_hdr(port: &mut (impl Read + ?Sized), cmd: u8, size: usize) -> Result<u8> {
+    let mut hdr = [0u8; 11];
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        read_exact_timeout(port, &mut hdr[..3], deadline.saturating_duration_since(Instant::now()))?;
+        anyhow::ensure!(hdr[..2] == [0x04, 0x0e], "Flash 读回应答前缀异常：{:02x?}", &hdr[..3]);
+        if hdr[2] == 0xff {
+            break;
+        }
+        let mut short = vec![0u8; 3 + usize::from(hdr[2])];
+        short[..3].copy_from_slice(&hdr[..3]);
+        read_exact_timeout(port, &mut short[3..], deadline.saturating_duration_since(Instant::now()))?;
+        // 连续 LinkCheck 的最后一条应答可能滞后；只跳过完整匹配的握手应答。
+        anyhow::ensure!(short == LINK_CHECK_ACK, "Flash cmd 0x{cmd:02X} 收到短应答：{short:02x?}");
+    }
+    read_exact_timeout(port, &mut hdr[3..], deadline.saturating_duration_since(Instant::now()))?;
+    anyhow::ensure!(hdr[..7] == [0x04, 0x0E, 0xFF, 0x01, 0xE0, 0xFC, 0xF4], "Flash 读回应答头异常：{:02x?}", &hdr[..7]);
+    anyhow::ensure!(hdr[9] == cmd, "Flash 读回命令不匹配：期望 0x{cmd:02X}，收到 0x{:02X}", hdr[9]);
+    let len = usize::from(u16::from_le_bytes([hdr[7], hdr[8]]));
+    let status = hdr[10];
+    anyhow::ensure!(status != 0 || len == size + 6, "Flash 读回长度异常：期望 {}，收到 {len}", size + 6);
+    Ok(status)
+}
+
+/// 一次只发一条读命令，收齐并核对该条应答后才允许发下一条。
+fn flash_cmd_exchange(port: &mut dyn serialport::SerialPort, tx: &[u8], addr: u32, size: usize, mode: FlashReadMode) -> Result<Vec<u8>> {
+    let cmd = tx[7];
+    let (mut retries, body_timeout) = match mode {
+        FlashReadMode::SectorFirst => (2, Duration::from_secs(20)),
+        FlashReadMode::SmallPackets => (1, Duration::from_secs(2)),
+    };
+    loop {
+        match mode {
+            FlashReadMode::SectorFirst => {
+                let _ = port.clear(serialport::ClearBuffer::Input);
+                port.write_all(tx)?;
+                port.flush()?;
+            }
+            // 直接写串口不经用户态缓冲；设备应答即确认发出，无需逐包 FlushFileBuffers。
+            FlashReadMode::SmallPackets => port.write_all(tx)?,
+        }
+        let result = match read_flash_rsp_hdr(port, cmd, size) {
+            Ok(0) => {
+                let mut body = vec![0u8; 4 + size];
+                read_exact_timeout(port, &mut body, body_timeout).map(|()| body)
+            }
+            Ok(status) => bail!("Flash cmd 0x{cmd:02X} @ 0x{addr:08X}: status={status}"),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(body) => {
+                anyhow::ensure!(body[..4] == addr.to_le_bytes(), "Flash 读回地址不匹配：期望 0x{addr:08X}，收到 {:02x?}", &body[..4]);
+                return Ok(body[4..].to_vec());
+            }
+            Err(e) => {
+                let timed_out = e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == ErrorKind::TimedOut);
+                if retries == 0 || (mode == FlashReadMode::SmallPackets && !timed_out) {
+                    return Err(e).with_context(|| format!("Flash cmd 0x{cmd:02X} @ 0x{addr:08X} 读回失败"));
+                }
+                log::debug!("Flash cmd 0x{cmd:02X} @ 0x{addr:08X} 读回失败，剩余 {retries} 次重试：{e}");
+                retries -= 1;
+                if mode == FlashReadMode::SmallPackets {
+                    log::warn!("Flash @ 0x{addr:08X} 小包超时，丢弃残包并原址重读一次：{e}");
+                    discard_late_read_data(port)?;
+                } else {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
 }
 
 /// `FLASH_CMD_SECTOR_READ`(0x09)：读取一个 4K 扇区。
 ///
 /// 先走 0x09 一次读 4K（快），但实测 2Mbps 下 4111 字节的突发应答会随机丢
-/// 尾部几个字节（观察到 4109/4111、4096/4100）。失败时降级为 16 次
-/// `FLASH_CMD_READ`(0x08) 小包读，每次 ≤255 字节，突发短、可靠。
-pub(crate) fn read_flash_sector(port: &mut dyn serialport::SerialPort, addr: u32) -> Result<Vec<u8>> {
+/// 尾部几个字节（观察到 4109/4111、4096/4100）。失败时用不超过 255 字节的小包
+/// 读完整个扇区，最后一个包还需读 16 字节。
+fn read_flash_sector(port: &mut dyn serialport::SerialPort, addr: u32) -> Result<Vec<u8>> {
     if let Ok(data) = read_flash_sector_fast(port, addr) {
         return Ok(data);
     }
     log::debug!("read_flash_sector: 0x{addr:08X} 0x09 突发读失败，降级为 0x08 小包读");
-    let mut out = Vec::with_capacity(SECTOR_SIZE);
-    for i in 0..(SECTOR_SIZE / FLASH_READ_MAX) {
-        let off = (i * FLASH_READ_MAX) as u32;
-        out.extend_from_slice(&read_flash_small(port, addr + off, FLASH_READ_MAX as u8)?);
-    }
-    Ok(out)
+    read_small_chunks(addr, SECTOR_SIZE, |at, size| read_flash_small(port, at, size, FlashReadMode::SectorFirst))
 }
 
 /// `FLASH_CMD_SECTOR_READ`(0x09)` 快速路径。
@@ -381,57 +425,70 @@ fn read_flash_sector_fast(port: &mut dyn serialport::SerialPort, addr: u32) -> R
     let [a0, a1, a2, a3] = addr.to_le_bytes();
     // LEN = 1(cmd) + 4(addr)
     let tx = [0x01u8, 0xE0, 0xFC, 0xFF, 0xF4, 0x05, 0x00, 0x09, a0, a1, a2, a3];
-    let payload = flash_cmd_exchange(port, &tx, 0x09)?;
-    if payload.len() != 4 + SECTOR_SIZE {
-        bail!("Flash sector read: 期望 {} 字节，实际 {}", 4 + SECTOR_SIZE, payload.len());
+    flash_cmd_exchange(port, &tx, addr, SECTOR_SIZE, FlashReadMode::SectorFirst)
+}
+
+/// 一次正常的串口读超时（200 ms）表示线路已安静。读掉滞留字节，不调用 PurgeComm。
+fn discard_late_read_data(port: &mut dyn serialport::SerialPort) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut buf = [0u8; 256];
+    while Instant::now() < deadline {
+        match port.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::TimedOut => return Ok(()),
+            Err(e) if e.kind() != ErrorKind::Interrupted => return Err(e).context("清理上次读回的残包失败"),
+            _ => continue,
+        }
     }
-    let echo = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    if echo != addr {
-        bail!("Flash sector read: addr echo mismatch sent 0x{addr:08X} got 0x{echo:08X}");
-    }
-    Ok(payload[4..].to_vec())
+    bail!("串口仍在接收数据，停止本次读回")
 }
 
 /// `FLASH_CMD_READ`(0x08)：读取 `size`（≤255）字节。
-fn read_flash_small(port: &mut dyn serialport::SerialPort, addr: u32, size: u8) -> Result<Vec<u8>> {
-    debug_assert!(size as usize <= FLASH_READ_MAX);
+fn read_flash_small(port: &mut dyn serialport::SerialPort, addr: u32, size: u8, mode: FlashReadMode) -> Result<Vec<u8>> {
     let [a0, a1, a2, a3] = addr.to_le_bytes();
     // LEN = 1(cmd) + 4(addr) + 1(size)
     let tx = [0x01u8, 0xE0, 0xFC, 0xFF, 0xF4, 0x06, 0x00, 0x08, a0, a1, a2, a3, size];
-    let payload = flash_cmd_exchange(port, &tx, 0x08)?;
-    if payload.len() < 4 {
-        bail!("Flash read: 短应答 {} 字节", payload.len());
+    flash_cmd_exchange(port, &tx, addr, usize::from(size), mode)
+}
+
+/// 按小包连续读回区间，整扇区降级和不足一扇区的尾段共用。
+fn read_small_chunks(addr: u32, len: usize, mut read: impl FnMut(u32, u8) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    for offset in (0..len).step_by(FLASH_READ_MAX) {
+        let at = addr.checked_add(u32::try_from(offset)?).context("Flash 地址溢出")?;
+        let size = (len - offset).min(FLASH_READ_MAX) as u8;
+        out.extend(read(at, size)?);
     }
-    let echo = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    if echo != addr {
-        bail!("Flash read: addr echo mismatch sent 0x{addr:08X} got 0x{echo:08X}");
-    }
-    let data = payload[4..].to_vec();
-    if data.len() != size as usize {
-        bail!("Flash read: 期望 {size} 字节，实际 {} 字节", data.len());
-    }
-    Ok(data)
+    Ok(out)
 }
 
 /// 读取任意长度的 flash 区间。
 ///
-/// 整扇区用 0x09 一次读 4K（快），尾部不足一扇区用 0x08 分片读（每片 ≤255）。
-pub(crate) fn read_flash_range(port: &mut dyn serialport::SerialPort, addr: u32, len: u64) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(len as usize);
-    let mut cur = addr;
-    let mut remaining = len;
-
-    while remaining >= SECTOR_SIZE as u64 {
-        out.extend_from_slice(&read_flash_sector(port, cur)?);
-        cur = cur.checked_add(SECTOR_SIZE as u32).context("Flash 地址溢出")?;
-        remaining -= SECTOR_SIZE as u64;
+/// 常规路径整扇区走 0x09；小包模式从第一包起就只发 0x08。
+fn read_flash_range(port: &mut dyn serialport::SerialPort, addr: u32, len: u64, cancel: &AtomicBool, mode: FlashReadMode, mut on_read: impl FnMut(usize)) -> Result<Vec<u8>> {
+    anyhow::ensure!(len <= u64::from(u32::MAX - addr) + 1, "读回范围超出 32 位 Flash 地址空间");
+    let len = usize::try_from(len)?;
+    let mut out = Vec::with_capacity(len);
+    if mode == FlashReadMode::SmallPackets {
+        // 给握手末尾在途的 LinkCheck 应答留出周转时间，在首条读命令前仅清一次输入。
+        std::thread::sleep(Duration::from_millis(50));
+        port.clear(serialport::ClearBuffer::Input).context("清理握手残留应答失败")?;
     }
-    while remaining > 0 {
-        let n = remaining.min(FLASH_READ_MAX as u64) as u8;
-        let got = read_flash_small(port, cur, n)?;
-        out.extend_from_slice(&got);
-        cur = cur.checked_add(n as u32).context("Flash 地址溢出")?;
-        remaining -= n as u64;
+    for offset in (0..len).step_by(SECTOR_SIZE) {
+        crate::raw::check_cancel(cancel)?;
+        let at = addr + offset as u32;
+        let size = (len - offset).min(SECTOR_SIZE);
+        let data = if mode == FlashReadMode::SectorFirst && size == SECTOR_SIZE {
+            read_flash_sector(port, at)?
+        } else {
+            read_small_chunks(at, size, |at, size| {
+                crate::raw::check_cancel(cancel)?;
+                read_flash_small(port, at, size, mode)
+            })?
+        };
+        anyhow::ensure!(data.len() == size, "Flash 读回不完整：0x{at:08X} 期望 {size} 字节，实际 {} 字节", data.len());
+        out.extend(data);
+        on_read(out.len());
     }
     Ok(out)
 }
@@ -918,10 +975,9 @@ pub fn build_script_image(folders: &[&Path], info: &SocInfo, luac_debug: Option<
 
 // ─── Bootloader connection helper ─────────────────────────────────────────────
 
-/// Connect to BK7258 bootloader and prepare for flash operations.
-///
-/// Returns an open serial port that has completed handshake, baud switch, and SR unprotect.
-fn connect_bootloader(port: &str, flash_br: u32, cancel: &AtomicBool, on_progress: &ProgressCallback) -> Result<Box<dyn serialport::SerialPort>> {
+/// 以 ROM 的初始速率握手，不修改 Flash 状态寄存器。
+fn enter_bootloader(port: &str, cancel: &AtomicBool, on_progress: &ProgressCallback) -> Result<Box<dyn serialport::SerialPort>> {
+    crate::raw::check_cancel(cancel)?;
     on_progress(&FlashProgress::info("Connecting", 5.0, &format!("Opening {port} @ 115200…")));
     let mut serial = serialport::new(port, 115_200)
         .timeout(Duration::from_millis(200))
@@ -933,7 +989,12 @@ fn connect_bootloader(port: &str, flash_br: u32, cancel: &AtomicBool, on_progres
         bail!("Cannot enter bootloader mode on {port}. Check cable and DTR/RTS wiring.");
     }
     on_progress(&FlashProgress::info("Connecting", 15.0, "Bootloader link established!"));
+    crate::raw::check_cancel(cancel)?;
+    Ok(serial)
+}
 
+fn connect_bootloader_link(port: &str, flash_br: u32, cancel: &AtomicBool, on_progress: &ProgressCallback) -> Result<Box<dyn serialport::SerialPort>> {
+    let mut serial = enter_bootloader(port, cancel, on_progress)?;
     if flash_br != 115_200 {
         on_progress(&FlashProgress::info("Connecting", 18.0, &format!("Switching to {flash_br} bps…")));
         match set_baud_rate(&mut *serial, flash_br, 200) {
@@ -953,6 +1014,49 @@ fn connect_bootloader(port: &str, flash_br: u32, cancel: &AtomicBool, on_progres
         bail!("Flash cancelled by user");
     }
 
+    Ok(serial)
+}
+
+/// 只读备份：Windows 上按当前端口的 USB 身份选模式，整个备份共用一个串口句柄。
+pub(crate) fn dump_flash(port: &str, baud: DumpBaud, addr: u32, len: u64, cancel: &AtomicBool, on_progress: &ProgressCallback) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    let mode = windows_dump_mode(port, &serialport::available_ports().unwrap_or_default());
+    #[cfg(not(windows))]
+    let mode = FlashReadMode::SectorFirst;
+    dump_flash_with_mode(port, baud, addr, len, cancel, on_progress, mode)
+}
+
+fn dump_flash_with_mode(port: &str, baud: DumpBaud, addr: u32, len: u64, cancel: &AtomicBool, on_progress: &ProgressCallback, mode: FlashReadMode) -> Result<Vec<u8>> {
+    let baud = match (mode, baud) {
+        (FlashReadMode::SmallPackets, DumpBaud::FromSoc(_)) => 115_200,
+        (_, DumpBaud::FromSoc(rate) | DumpBaud::Explicit(rate)) => rate,
+    };
+    anyhow::ensure!(baud > 0, "读回波特率必须大于零");
+    if mode == FlashReadMode::SmallPackets {
+        on_progress(&FlashProgress::info(
+            "Connecting",
+            5.0,
+            &format!("{port} 备份兼容模式：目标 {baud} bps，每包最多读取 255 字节"),
+        ));
+    }
+    let mut serial = enter_bootloader(port, cancel, on_progress)?;
+    if baud != 115_200 {
+        anyhow::ensure!(set_baud_rate(&mut *serial, baud, 200)?, "未收到 {baud} bps 的有效切速应答，已停止备份");
+        let host_baud = serial.baud_rate().context("读取主机串口速率失败")?;
+        anyhow::ensure!(host_baud == baud, "目标速率 {baud} bps，主机实际配置 {host_baud} bps，已停止备份");
+        on_progress(&FlashProgress::info("BaudRate", 20.0, &format!("{port} 已确认板端切速应答及主机波特率：{baud} bps")));
+    }
+    read_flash_range(&mut *serial, addr, len, cancel, mode, |read| {
+        if read.is_multiple_of(SECTOR_SIZE * SECTORS_PER_BLOCK) || read as u64 == len {
+            let pct = 20.0 + 79.0 * (read as f32 / len as f32);
+            on_progress(&FlashProgress::info("RawDump", pct, &format!("已读回 {read}/{len} 字节")).with_region("raw"));
+        }
+    })
+}
+
+/// 擦写会话还需按 Flash 型号解除写保护；只读备份不走这一步。
+fn connect_bootloader(port: &str, flash_br: u32, cancel: &AtomicBool, on_progress: &ProgressCallback) -> Result<Box<dyn serialport::SerialPort>> {
+    let mut serial = connect_bootloader_link(port, flash_br, cancel, on_progress)?;
     match get_flash_mid(&mut *serial) {
         Ok(m) => {
             on_progress(&FlashProgress::info("Connecting", 22.0, &format!("Flash MID: 0x{m:06x}")));
@@ -1288,7 +1392,7 @@ impl crate::raw::RawFlashDevice for Bk7258Raw {
         }
         // SDK `FLASH_CMD_READ`(0x08) / `FLASH_CMD_SECTOR_READ`(0x09) 提供真读回，
         // 所以这里能直接在主机端比对，不需要依赖设备端 CRC。
-        let actual = read_flash_range(&mut *self.port, addr, data.len() as u64)?;
+        let actual = read_flash_range(&mut *self.port, addr, data.len() as u64, &self.cancel, FlashReadMode::SectorFirst, |_| {})?;
         let expected_digest = crate::md5_hex(data);
         if actual != data {
             let actual_digest = crate::md5_hex(&actual);
@@ -1308,7 +1412,7 @@ impl crate::raw::RawFlashDevice for Bk7258Raw {
         if len == 0 {
             return Ok(Vec::new());
         }
-        read_flash_range(&mut *self.port, addr, len)
+        read_flash_range(&mut *self.port, addr, len, &self.cancel, FlashReadMode::SectorFirst, |_| {})
     }
 
     fn reset(&mut self) {
@@ -1318,6 +1422,176 @@ impl crate::raw::RawFlashDevice for Bk7258Raw {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_backup_mode_matches_the_selected_port_and_usb_id() {
+        use serialport::{SerialPortInfo, SerialPortType, UsbPortInfo};
+
+        let usb = |port: &str, vid, pid| SerialPortInfo {
+            port_name: port.into(),
+            port_type: SerialPortType::UsbPort(UsbPortInfo {
+                vid,
+                pid,
+                manufacturer: None,
+                product: None,
+                serial_number: None,
+                interface: None,
+            }),
+        };
+        let ports = [
+            usb("COM17", 0x1a86, 0x7523),
+            usb("COM8", 0x1a86, 0x55d3),
+            usb("COM9", 0x0403, 0x7523),
+            SerialPortInfo {
+                port_name: "COM10".into(),
+                port_type: SerialPortType::Unknown,
+            },
+        ];
+        for name in ["COM17", "com17", r"\\.\COM17", "COM10", "COM99"] {
+            assert_eq!(windows_dump_mode(name, &ports), FlashReadMode::SmallPackets, "{name}");
+        }
+        for name in ["COM8", r"\\.\com8", r"\\?\COM9"] {
+            assert_eq!(windows_dump_mode(name, &ports), FlashReadMode::SectorFirst, "{name}");
+        }
+        assert_eq!(windows_dump_mode("COM8", &[]), FlashReadMode::SmallPackets);
+    }
+
+    #[test]
+    fn small_read_rejects_wrong_command_or_length_before_reading_body() {
+        let mut hdr = [0x04, 0x0e, 0xff, 0x01, 0xe0, 0xfc, 0xf4, 5, 1, 8, 0];
+        assert_eq!(read_flash_rsp_hdr(&mut &hdr[..], 8, 255).unwrap(), 0);
+        let mut with_late_link = LINK_CHECK_ACK.to_vec();
+        with_late_link.extend_from_slice(&hdr);
+        assert_eq!(read_flash_rsp_hdr(&mut &with_late_link[..], 8, 255).unwrap(), 0);
+        assert!(read_flash_rsp_hdr(&mut &hdr[..], 9, 255).is_err());
+        hdr[7..9].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(read_flash_rsp_hdr(&mut &hdr[..], 8, 255).is_err());
+        hdr[7..9].copy_from_slice(&2u16.to_le_bytes());
+        hdr[10] = 1;
+        assert_eq!(read_flash_rsp_hdr(&mut &hdr[..], 8, 255).unwrap(), 1);
+    }
+
+    /// 通过伪终端走完整握手和备份。只接受 LinkCheck 和 0x08，逐包核对请求地址与输出。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compatible_dump_reads_eight_mib_without_switching_baud_or_sending_sector_reads() {
+        use serialport::SerialPort;
+        use std::io::Write;
+
+        let (mut peer, slave) = serialport::TTYPort::pair().unwrap();
+        peer.set_timeout(Duration::from_secs(5)).unwrap();
+        let port_name = slave.name().unwrap();
+        let addr = 0x1234u32;
+        let image: Vec<_> = (0..8 * 1024 * 1024u32).map(|i| ((i ^ (i >> 11) ^ (i >> 17)) & 255) as u8).collect();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let mut offset = 0;
+                while offset < image.len() {
+                    let mut hdr = [0u8; 4];
+                    peer.read_exact(&mut hdr).unwrap();
+                    assert_eq!(hdr[..3], [1, 0xe0, 0xfc]);
+                    if hdr[3] == 1 {
+                        let mut cmd = [0u8; 1];
+                        peer.read_exact(&mut cmd).unwrap();
+                        assert_eq!(cmd, [0]);
+                        peer.write_all(&[4, 0x0e, 5, 1, 0xe0, 0xfc, 1, 0]).unwrap();
+                        continue;
+                    }
+                    assert_eq!(hdr[3], 0xff);
+                    let mut cmd = [0u8; 9];
+                    peer.read_exact(&mut cmd).unwrap();
+                    assert_eq!(cmd[..4], [0xf4, 6, 0, 8]);
+                    assert_eq!(cmd[4..8], (addr + offset as u32).to_le_bytes());
+                    let size = usize::from(cmd[8]);
+                    assert!((1..=255).contains(&size));
+                    let [lo, hi] = (size as u16 + 6).to_le_bytes();
+                    let mut reply = vec![4, 0x0e, 0xff, 1, 0xe0, 0xfc, 0xf4, lo, hi, 8, 0];
+                    reply.extend_from_slice(&cmd[4..8]);
+                    reply.extend_from_slice(&image[offset..offset + size]);
+                    peer.write_all(&reply).unwrap();
+                    offset += size;
+                }
+            });
+            let progress: ProgressCallback = Box::new(|_| {});
+            let data = dump_flash_with_mode(
+                &port_name,
+                DumpBaud::FromSoc(2_000_000),
+                addr,
+                image.len() as u64,
+                &AtomicBool::new(false),
+                &progress,
+                FlashReadMode::SmallPackets,
+            )
+            .unwrap();
+            assert!(data == image, "备份镜像与虚拟设备不一致");
+        });
+    }
+
+    #[test]
+    fn small_reads_cover_entire_sector_including_last_16_bytes() {
+        let addr = 0xffff_f000;
+        let expected: Vec<u8> = (0..SECTOR_SIZE).map(|i| (i % 251) as u8).collect();
+        let mut next = 0;
+        let data = read_small_chunks(addr, SECTOR_SIZE, |at, size| {
+            let offset = (at - addr) as usize;
+            assert_eq!(offset, next);
+            next += usize::from(size);
+            Ok(expected[offset..next].to_vec())
+        })
+        .unwrap();
+        assert_eq!(data, expected);
+    }
+
+    /// 高速小包收到半个应答时必须丢弃旧数据，用原地址和长度重读，不能拼接两包。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn compatible_dump_retries_partial_reply_at_explicit_baud() {
+        use serialport::SerialPort;
+        use std::io::Write;
+
+        let (mut peer, slave) = serialport::TTYPort::pair().unwrap();
+        peer.set_timeout(Duration::from_secs(5)).unwrap();
+        let port = slave.name().unwrap();
+        let addr = 0x1700u32;
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let mut prefix = [0u8; 4];
+                loop {
+                    peer.read_exact(&mut prefix).unwrap();
+                    assert_eq!(prefix[..3], [1, 0xe0, 0xfc]);
+                    if prefix[3] != 1 {
+                        break;
+                    }
+                    let mut cmd = [0u8; 1];
+                    peer.read_exact(&mut cmd).unwrap();
+                    assert_eq!(cmd, [0]);
+                    peer.write_all(&LINK_CHECK_ACK).unwrap();
+                }
+                assert_eq!(prefix[3], 6);
+                let mut speed = [0u8; 6];
+                peer.read_exact(&mut speed).unwrap();
+                assert_eq!(speed[0], 0x0f);
+                assert_eq!(speed[1..5], 460800u32.to_le_bytes());
+                let mut echo = vec![4, 0x0e, 9, 1, 0xe0, 0xfc];
+                echo.extend_from_slice(&speed);
+                peer.write_all(&echo).unwrap();
+                let mut read_reply = vec![4, 0x0e, 0xff, 1, 0xe0, 0xfc, 0xf4, 10, 0, 8, 0];
+                read_reply.extend_from_slice(&addr.to_le_bytes());
+                for data in [&[0xff, 0xff][..], &[1, 2, 3, 4]] {
+                    let mut tx = [0u8; 13];
+                    peer.read_exact(&mut tx).unwrap();
+                    assert_eq!(tx[..8], [1, 0xe0, 0xfc, 0xff, 0xf4, 6, 0, 8]);
+                    assert_eq!(tx[8..12], addr.to_le_bytes());
+                    assert_eq!(tx[12], 4);
+                    peer.write_all(&read_reply).unwrap();
+                    peer.write_all(data).unwrap();
+                }
+            });
+            let progress: ProgressCallback = Box::new(|_| {});
+            let data = dump_flash_with_mode(&port, DumpBaud::Explicit(460800), addr, 4, &AtomicBool::new(false), &progress, FlashReadMode::SmallPackets).unwrap();
+            assert_eq!(data, [1, 2, 3, 4]);
+        });
+    }
 
     #[test]
     fn collect_script_files_includes_nested() {
@@ -1472,7 +1746,7 @@ mod resource_download_tests {
         let info = luatos_soc::read_soc_info(&soc).expect("read soc info");
         let cancel = AtomicBool::new(false);
         let on_progress: ProgressCallback = Box::new(|p| println!("  [{}] {}", p.stage, p.message));
-        let mut serial = connect_bootloader(&port, info.flash_baud_rate(), &cancel, &on_progress).expect("connect bootloader");
+        let mut serial = connect_bootloader_link(&port, info.flash_baud_rate(), &cancel, &on_progress).expect("connect bootloader");
 
         let addr = info.script_addr();
         println!("\n>>> 目标地址 script_addr = 0x{addr:08X}");

@@ -411,6 +411,9 @@ enum FlashCommands {
         /// Serial port (e.g. COM6)
         #[arg(long)]
         port: String,
+        /// Air8101 握手后的读回波特率；Windows CH340 默认 115200，指定速率仍按小包读
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..), conflicts_with = "partition")]
+        baud: Option<u32>,
         /// 起始地址，支持 0x 前缀（非 Air8609W/D126）
         #[arg(long, required_unless_present = "partition")]
         addr: Option<String>,
@@ -899,11 +902,22 @@ fn main() {
             FlashCommands::Dump {
                 soc,
                 port,
+                baud,
                 addr,
                 len,
                 partition,
                 output,
-            } => cmd_flash::cmd_flash_dump(&soc, &port, addr.as_deref(), len.as_deref(), partition.as_deref(), &output, progress_step, &cli.format),
+            } => cmd_flash::cmd_flash_dump(
+                &soc,
+                &port,
+                baud,
+                addr.as_deref(),
+                len.as_deref(),
+                partition.as_deref(),
+                &output,
+                progress_step,
+                &cli.format,
+            ),
             FlashCommands::Test {
                 soc,
                 port,
