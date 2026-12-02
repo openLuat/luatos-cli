@@ -1,7 +1,13 @@
-// F101 分区化 SOC（format = f101s3-partitioned-soc-v1 / f101s4-partitioned-soc-v1）的强类型元数据与硬件前校验。
+// F101（F101S3/F101S4）101 号固件包：标准 info.json + partitions.json 的强类型视图与硬件前校验。
 //
-// 该格式没有 legacy 的 rom/script/download 字段，固件与地址都由 partitions/images 描述；
-// 所有偏移都以 info.json 为准，本模块不硬编码任何分区地址。
+// 固件包使用 SDK 的统一打包格式：`info.json` 是各型号共用的标准元数据（chip/rom/script/
+// download/fs/fota/user），F101 的 NOR 布局单独放在 `partitions.json`（firmware_type/
+// flash_size/erase_size/psram/partitions）。因此归档里没有镜像清单，也不声明镜像字节数与
+// SHA-256：镜像文件由 `info.json` 的角色字段决定（bootloader.bin / rom.file / script.file），
+// 字节数与 SHA-256 在加载时按归档内容现算。本模块不硬编码任何分区地址。
+//
+// 启动身份（`F101_CSDK_BOOT ... source=<id>`）不写在元数据里：SDK 把整行作为字面量编进
+// `app.img` 的只读段，因此从 app 镜像里提取，供刷机后的启动核对使用。
 
 use std::collections::BTreeMap;
 
@@ -9,72 +15,43 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::info::{deserialize_size_flex, deserialize_size_flex_required, SocChip};
+use crate::info::{deserialize_size_flex, deserialize_size_flex_required, SocInfo};
 use crate::{ChipFamily, SocArchive};
 
-/// F101S3 分区化 SOC 的 format 标识。
-pub const F101S3_FORMAT: &str = "f101s3-partitioned-soc-v1";
-/// F101S4 分区化 SOC 的 format 标识。
-pub const F101S4_FORMAT: &str = "f101s4-partitioned-soc-v1";
-/// 兼容别名，等价于 [`F101S3_FORMAT`] 这个 S3 显式常量。
-pub const F101_FORMAT: &str = F101S3_FORMAT;
-/// F101 的 firmware_type（101 固件包）。
+/// 分区表文件名（SDK 打包固定使用该名字）。
+pub const F101_PARTITIONS_FILE: &str = "partitions.json";
+/// Bootloader 镜像文件名（`info.json` 没有 Bootloader 角色字段，SDK 打包固定用该名字）。
+pub const F101_BOOTLOADER_FILE: &str = "bootloader.bin";
+/// F101 的 firmware_type（101 号固件包）。
 pub const F101_FIRMWARE_TYPE: u64 = 101;
 /// F101 完整 run 依赖的镜像分区角色：S3/S4 共用同一份 Bootloader，都只要求 bootloader/app/script。
 pub const F101_RUN_PARTITIONS: [&str; 3] = ["bootloader", "app", "script"];
-/// info.json 未给出 erase_size 时的缺省擦除块大小（字节）。
+/// partitions.json 未给出 erase_size 时的缺省擦除块大小（字节）。
 pub const F101_DEFAULT_ERASE_SIZE: u64 = 4096;
 
-/// info.json 中的 F101 扩展元数据（强类型，字段必填项由 serde 保证）。
+/// 启动行标记：SDK 把 `F101_CSDK_BOOT board=… model=… source=<id>` 编进 app 镜像的只读段。
+const BOOT_BANNERS: [&[u8]; 2] = [b"F101_CSDK_BOOT", b"F101_BOOT"];
+
+/// `partitions.json`：F101 的 NOR 布局（偏移与长度都是字节）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct F101Info {
-    pub format: String,
+pub struct F101Layout {
     #[serde(deserialize_with = "deserialize_size_flex_required")]
     pub firmware_type: u64,
-    pub chip: SocChip,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_id: Option<String>,
     #[serde(deserialize_with = "deserialize_size_flex_required")]
     pub flash_size: u64,
     #[serde(default, deserialize_with = "deserialize_size_flex", skip_serializing_if = "Option::is_none")]
     pub erase_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub psram: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_size_flex", skip_serializing_if = "Option::is_none")]
+    pub psram_base: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_size_flex", skip_serializing_if = "Option::is_none")]
+    pub psram_size: Option<u64>,
     pub partitions: BTreeMap<String, F101PartitionSpec>,
-    pub images: Vec<F101ImageSpec>,
 }
 
-impl F101Info {
-    /// 是否为 F101S4 包（chip.type 为 f101s4，大小写不敏感）。
-    pub fn is_s4(&self) -> bool {
-        self.chip.chip_type.eq_ignore_ascii_case("f101s4")
-    }
-
-    /// 元数据头部校验：chip 族、format 与型号配套、firmware_type、flash_size；不访问归档内容。
-    pub fn validate_header(&self) -> Result<()> {
-        // 先判芯片族：非 F101 芯片的问题与 format 版本无关，报 chip.type 才不误导。
-        ensure!(
-            ChipFamily::from_chip_type(&self.chip.chip_type) == ChipFamily::F101,
-            "F101 SOC 的 chip.type 不受支持: {}（期望 f101/f101s3/f101s4）",
-            self.chip.chip_type
-        );
-        ensure!(
-            (self.format == F101S3_FORMAT && !self.is_s4()) || (self.format == F101S4_FORMAT && self.is_s4()),
-            "不支持的 F101 SOC 格式/型号组合: format={} chip={}",
-            self.format,
-            self.chip.chip_type
-        );
-        ensure!(
-            self.firmware_type == F101_FIRMWARE_TYPE,
-            "F101 SOC 的 firmware_type 必须为 {F101_FIRMWARE_TYPE}，实际 {}",
-            self.firmware_type
-        );
-        ensure!(self.flash_size > 0, "F101 SOC 的 flash_size 必须大于 0");
-        ensure!(self.flash_size <= u32::MAX as u64, "F101 SOC 的 flash_size {} 超出 32 位地址空间", self.flash_size);
-        let erase_size = self.erase_size();
-        ensure!(erase_size > 0, "F101 SOC 的 erase_size 必须大于 0");
-        ensure!(erase_size <= u32::MAX as u64, "F101 SOC 的 erase_size {erase_size} 超出 32 位地址空间");
-        Ok(())
+impl F101Layout {
+    /// 解析 `partitions.json`。
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).context("Parse partitions.json")
     }
 
     /// 擦除块大小（字节），缺省按 4 KiB。
@@ -82,18 +59,37 @@ impl F101Info {
         self.erase_size.unwrap_or(F101_DEFAULT_ERASE_SIZE)
     }
 
-    /// 按名字取原始分区描述。
-    pub fn partition(&self, name: &str) -> Option<&F101PartitionSpec> {
-        self.partitions.get(name)
+    /// PSRAM 参数：`psram_base` 与 `psram_size` 都给全才算声明。
+    pub fn psram(&self) -> Option<F101Psram> {
+        Some(F101Psram {
+            base: self.psram_base?,
+            size: self.psram_size?,
+        })
+        .filter(|psram| psram.size > 0)
     }
 
-    /// 按分区名取镜像文件名。
-    pub fn image_file(&self, partition: &str) -> Option<&str> {
-        self.images.iter().find(|image| image.partition == partition).map(|image| image.file.as_str())
+    /// 头部校验：芯片族、firmware_type、flash 容量与擦除块；不访问归档内容。
+    pub fn validate(&self, chip_type: &str) -> Result<()> {
+        // 先判芯片族：非 F101 芯片的问题与 firmware_type 无关，报 chip.type 才不误导。
+        ensure!(
+            ChipFamily::from_chip_type(chip_type) == ChipFamily::F101,
+            "F101 固件包的 chip.type 不受支持: {chip_type}（期望 f101/f101s3/f101s4）"
+        );
+        ensure!(
+            self.firmware_type == F101_FIRMWARE_TYPE,
+            "F101 固件包的 firmware_type 必须为 {F101_FIRMWARE_TYPE}，实际 {}",
+            self.firmware_type
+        );
+        ensure!(self.flash_size > 0, "F101 固件包的 flash_size 必须大于 0");
+        ensure!(self.flash_size <= u32::MAX as u64, "F101 固件包的 flash_size {} 超出 32 位地址空间", self.flash_size);
+        let erase_size = self.erase_size();
+        ensure!(erase_size > 0, "F101 固件包的 erase_size 必须大于 0");
+        ensure!(erase_size <= u32::MAX as u64, "F101 固件包的 erase_size {erase_size} 超出 32 位地址空间");
+        Ok(())
     }
 }
 
-/// info.json 中的原始分区描述（字节偏移与字节长度）。
+/// `partitions.json` 中的原始分区描述（字节偏移与字节长度）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct F101PartitionSpec {
     #[serde(deserialize_with = "deserialize_size_flex_required")]
@@ -102,22 +98,15 @@ pub struct F101PartitionSpec {
     pub size: u64,
 }
 
-/// info.json 中的原始镜像描述（关联分区、归档内文件与完整性信息）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct F101ImageSpec {
-    pub partition: String,
-    pub file: String,
-    #[serde(deserialize_with = "deserialize_size_flex_required")]
-    pub offset: u64,
-    #[serde(deserialize_with = "deserialize_size_flex_required")]
+/// PSRAM 参数（字节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct F101Psram {
+    pub base: u64,
     pub size: u64,
-    #[serde(deserialize_with = "deserialize_size_flex_required")]
-    pub bytes: u64,
-    pub sha256: String,
 }
 
 /// 校验后的分区：偏移与长度均为字节，且已确认落在 flash 容量内、互不重叠。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct F101Partition {
     pub name: String,
     pub offset: u32,
@@ -136,8 +125,8 @@ impl F101Partition {
     }
 }
 
-/// 校验后的镜像：已确认与分区一致、文件名安全、字节数与 SHA-256 与归档内容相符。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 归档内的分区镜像：文件、所在分区与加载时现算的字节数、SHA-256。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct F101Image {
     pub partition: String,
     pub file: String,
@@ -155,47 +144,72 @@ impl F101Image {
 }
 
 /// 已通过硬件前校验的 F101 固件包视图（纯内存，不解包到临时目录）。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct F101Package {
-    info: F101Info,
+    /// `info.json` 的 `chip.type`（`f101s3` / `f101s4`）。
+    chip: String,
+    firmware_type: u64,
     flash_size: u32,
     erase_size: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    psram: Option<F101Psram>,
+    /// app 镜像里的启动标记 source（缺省表示镜像没有 `F101_CSDK_BOOT` 启动行）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_id: Option<String>,
     partitions: Vec<F101Partition>,
     images: Vec<F101Image>,
 }
 
 impl F101Package {
-    /// 从已打开的归档加载并校验 F101 包；legacy SOC 会明确报错。
+    /// 从已打开的归档加载并校验 F101 固件包；非 F101 包会明确报错。
     pub fn load(archive: &mut SocArchive) -> Result<Self> {
-        let info = archive.info().f101_meta().cloned().context("不是 F101 分区化 SOC（info.json 缺少 F101 分区化元数据）")?;
-        info.validate_header()?;
-        let flash_size = u32::try_from(info.flash_size).context("F101 flash_size 超出 32 位地址空间")?;
-        let erase_size = u32::try_from(info.erase_size()).context("F101 erase_size 超出 32 位地址空间")?;
-        let partitions = validate_partitions(&info, flash_size)?;
-        let images = validate_images(&info, &partitions, archive)?;
+        let info = archive.info().clone();
+        ensure!(
+            info.family() == ChipFamily::F101,
+            "不是 F101 固件包：chip.type={}（期望 f101/f101s3/f101s4）",
+            info.chip.chip_type
+        );
+        ensure!(
+            archive.exists(F101_PARTITIONS_FILE),
+            "F101 固件包缺少 {F101_PARTITIONS_FILE}：当前 SDK 把 NOR 布局放在该文件里，请用新版 SDK 重新打包 .soc"
+        );
+        let layout = F101Layout::parse(&archive.read(F101_PARTITIONS_FILE)?)?;
+        layout.validate(&info.chip.chip_type)?;
+        let flash_size = u32::try_from(layout.flash_size).context("F101 flash_size 超出 32 位地址空间")?;
+        let erase_size = u32::try_from(layout.erase_size()).context("F101 erase_size 超出 32 位地址空间")?;
+        let partitions = validate_partitions(&layout, flash_size)?;
+        let (images, source_id) = load_images(&info, &partitions, archive)?;
         Ok(Self {
-            info,
+            chip: info.chip.chip_type,
+            firmware_type: layout.firmware_type,
             flash_size,
             erase_size,
+            psram: layout.psram(),
+            source_id,
             partitions,
             images,
         })
     }
 
-    /// 打开 .soc 并加载校验 F101 包（仍为纯内存读取）。
+    /// 打开 .soc 并加载校验 F101 固件包（仍为纯内存读取）。
     pub fn load_from_soc(soc_path: &str) -> Result<Self> {
         let mut archive = SocArchive::open(soc_path)?;
         Self::load(&mut archive)
     }
 
-    /// 原始 F101 元数据（含 psram、source_id 等未校验字段）。
-    pub fn info(&self) -> &F101Info {
-        &self.info
+    /// `info.json` 的 `chip.type`。
+    pub fn chip_type(&self) -> &str {
+        &self.chip
     }
 
-    /// 是否为 F101S4 包（委托元数据的型号判断）。
+    /// 是否为 F101S4 包（chip.type 为 f101s4，大小写不敏感）。
     pub fn is_s4(&self) -> bool {
-        self.info.is_s4()
+        self.chip.eq_ignore_ascii_case("f101s4")
+    }
+
+    /// 固件号（F101 固定为 101）。
+    pub fn firmware_type(&self) -> u64 {
+        self.firmware_type
     }
 
     /// flash 容量（字节）。
@@ -206,6 +220,16 @@ impl F101Package {
     /// 擦除块大小（字节）。
     pub fn erase_size(&self) -> u32 {
         self.erase_size
+    }
+
+    /// PSRAM 参数（未声明时为 `None`）。
+    pub fn psram(&self) -> Option<F101Psram> {
+        self.psram
+    }
+
+    /// app 镜像里的启动标记 source（`F101_CSDK_BOOT`/`F101_BOOT` 行）；没有启动行时为 `None`。
+    pub fn source_id(&self) -> Option<&str> {
+        self.source_id.as_deref()
     }
 
     /// 已校验分区，按偏移升序。
@@ -235,10 +259,16 @@ impl F101Package {
 
     /// 要求指定分区存在镜像，否则报错。
     pub fn require_image(&self, partition: &str) -> Result<&F101Image> {
-        self.image(partition).with_context(|| format!("F101 SOC 缺少分区 {partition} 的镜像"))
+        self.image(partition).with_context(|| {
+            if self.partition(partition).is_some() {
+                format!("F101 固件包的分区 {partition} 没有镜像文件")
+            } else {
+                format!("F101 固件包缺少分区 {partition}")
+            }
+        })
     }
 
-    /// 完整 run 所需的镜像：S3/S4 统一为 bootloader/app/script；res 不参与 run。
+    /// 完整 run 所需的镜像：S3/S4 统一为 bootloader/app/script。
     pub fn require_run_images(&self) -> Result<()> {
         for partition in F101_RUN_PARTITIONS {
             self.require_image(partition)?;
@@ -246,7 +276,7 @@ impl F101Package {
         Ok(())
     }
 
-    /// 读取指定分区的镜像内容，并再次按声明的字节数与 SHA-256 校验。
+    /// 读取指定分区的镜像内容，并再次按加载时缓存的字节数与 SHA-256 校验。
     pub fn image_bytes(&self, partition: &str, archive: &mut SocArchive) -> Result<Vec<u8>> {
         let image = self.require_image(partition)?;
         let data = archive.read(&image.file)?;
@@ -255,24 +285,42 @@ impl F101Package {
     }
 }
 
-/// info.json 是否声明为 F101 分区化 SOC（S3/S4 format 标记或 f101/f101s3/f101s4 芯片名）。
-pub fn is_f101_info(value: &serde_json::Value) -> bool {
-    let format_matches = value
-        .get("format")
-        .and_then(|format| format.as_str())
-        .is_some_and(|format| format == F101S3_FORMAT || format == F101S4_FORMAT);
-    let chip_matches = value
-        .get("chip")
-        .and_then(|chip| chip.get("type"))
-        .and_then(|chip_type| chip_type.as_str())
-        .is_some_and(|chip_type| ChipFamily::from_chip_type(chip_type) == ChipFamily::F101);
-    format_matches || chip_matches
+/// 从 app 镜像里提取启动标记 source：SDK 把 `F101_CSDK_BOOT … source=<id>` 作为一段 C
+/// 字符串字面量编进只读段，因此按「同一个字面量内」找 `source=` 的值（到空白或结尾）。
+pub fn extract_source_id(image: &[u8]) -> Option<String> {
+    BOOT_BANNERS.iter().find_map(|banner| {
+        let mut from = 0;
+        while let Some(offset) = find(&image[from..], banner) {
+            let start = from + offset + banner.len();
+            let end = image[start..].iter().position(|&byte| byte == 0).map_or(image.len(), |len| start + len);
+            if let Some(source) = parse_boot_source(&image[start..end]) {
+                return Some(source);
+            }
+            from = start;
+        }
+        None
+    })
 }
 
-fn validate_partitions(info: &F101Info, flash_size: u32) -> Result<Vec<F101Partition>> {
-    ensure!(!info.partitions.is_empty(), "F101 SOC 未声明任何分区");
-    let mut partitions = Vec::with_capacity(info.partitions.len());
-    for (name, spec) in &info.partitions {
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// 启动行剩余部分里的 `source=` 值（到空白或结尾），没有则为 `None`。
+fn parse_boot_source(rest: &[u8]) -> Option<String> {
+    let position = find(rest, b"source=")? + b"source=".len();
+    let value = &rest[position..];
+    let end = value.iter().position(|byte| !byte.is_ascii_graphic()).unwrap_or(value.len());
+    (end > 0).then(|| String::from_utf8_lossy(&value[..end]).into_owned())
+}
+
+fn validate_partitions(layout: &F101Layout, flash_size: u32) -> Result<Vec<F101Partition>> {
+    ensure!(!layout.partitions.is_empty(), "F101 partitions.json 未声明任何分区");
+    let mut partitions = Vec::with_capacity(layout.partitions.len());
+    for (name, spec) in &layout.partitions {
         ensure!(!name.is_empty() && name.trim() == name, "F101 分区名无效: {name:?}");
         ensure!(spec.size > 0, "F101 分区 {name} 的 size 必须大于 0");
         let end = spec.offset.checked_add(spec.size).with_context(|| format!("F101 分区 {name} 的 offset+size 溢出"))?;
@@ -304,64 +352,53 @@ fn validate_partitions(info: &F101Info, flash_size: u32) -> Result<Vec<F101Parti
     Ok(partitions)
 }
 
-fn validate_images(info: &F101Info, partitions: &[F101Partition], archive: &mut SocArchive) -> Result<Vec<F101Image>> {
-    ensure!(!info.images.is_empty(), "F101 SOC 未声明任何镜像");
-    let mut images: Vec<F101Image> = Vec::with_capacity(info.images.len());
-    for spec in &info.images {
-        let partition = partitions
-            .iter()
-            .find(|partition| partition.name == spec.partition)
-            .with_context(|| format!("F101 镜像 {} 引用了未声明的分区 {}", spec.file, spec.partition))?;
+/// 按 `info.json` 的角色字段加载三个镜像（bootloader.bin / rom.file / script.file）。
+///
+/// 分区存在而镜像文件缺失、镜像超出分区容量都直接报错：这类包不完整，不能带着残包去写 NOR。
+/// app 镜像同时用于提取启动标记 source，返回给调用方。
+fn load_images(info: &SocInfo, partitions: &[F101Partition], archive: &mut SocArchive) -> Result<(Vec<F101Image>, Option<String>)> {
+    let roles = [
+        ("bootloader", F101_BOOTLOADER_FILE.to_string()),
+        ("app", info.rom.file.clone()),
+        ("script", info.script.file.clone()),
+    ];
+    let mut images = Vec::with_capacity(roles.len());
+    let mut source_id = None;
+    for (partition_name, file) in roles {
+        let Some(partition) = partitions.iter().find(|partition| partition.name == partition_name) else {
+            continue;
+        };
+        ensure!(is_simple_relative_file(&file), "F101 镜像文件名不安全: {file:?}（只允许简单相对文件名）");
+        ensure!(archive.exists(&file), "F101 分区 {partition_name} 的镜像 {file} 不在 .soc 归档中");
+        let data = archive.read(&file)?;
+        ensure!(!data.is_empty(), "F101 镜像 {file} 为空");
+        let bytes = u32::try_from(data.len()).with_context(|| format!("F101 镜像 {file} 长度超出 32 位"))?;
         ensure!(
-            spec.offset == partition.offset as u64,
-            "F101 镜像 {} 的 offset 0x{:X} 与分区 {} 的 0x{:X} 不一致",
-            spec.file,
-            spec.offset,
-            spec.partition,
-            partition.offset
-        );
-        ensure!(
-            spec.size == partition.size as u64,
-            "F101 镜像 {} 的 size 0x{:X} 与分区 {} 的 0x{:X} 不一致",
-            spec.file,
-            spec.size,
-            spec.partition,
+            bytes <= partition.size,
+            "F101 镜像 {file} 的 {bytes} 字节超出分区 {partition_name} 的容量 {} 字节",
             partition.size
         );
-        ensure!(is_simple_relative_file(&spec.file), "F101 镜像文件名不安全: {:?}（只允许简单相对文件名）", spec.file);
-        ensure!(spec.bytes > 0, "F101 镜像 {} 的 bytes 必须大于 0", spec.file);
-        ensure!(
-            spec.bytes <= spec.size,
-            "F101 镜像 {} 的 bytes {} 超出分区 {} 的容量 {}",
-            spec.file,
-            spec.bytes,
-            spec.partition,
-            spec.size
-        );
-        ensure!(is_sha256_hex(&spec.sha256), "F101 镜像 {} 的 sha256 格式无效: {}", spec.file, spec.sha256);
-        ensure!(!images.iter().any(|image| image.partition == spec.partition), "F101 分区 {} 存在多个镜像", spec.partition);
-        ensure!(archive.exists(&spec.file), "F101 镜像 {} 不存在于 .soc 归档中", spec.file);
-        let data = archive.read(&spec.file)?;
-        let mut image = F101Image {
-            partition: spec.partition.clone(),
-            file: spec.file.clone(),
+        if partition_name == "app" {
+            source_id = extract_source_id(&data);
+        }
+        images.push(F101Image {
+            partition: partition_name.to_string(),
+            file,
             offset: partition.offset,
             size: partition.size,
-            bytes: u32::try_from(spec.bytes).context("F101 镜像 bytes 超出 32 位长度")?,
-            sha256: spec.sha256.clone(),
-        };
-        image.sha256 = verify_image(&image, &data)?;
-        images.push(image);
+            bytes,
+            sha256: format!("{:x}", Sha256::digest(&data)),
+        });
     }
     images.sort_by_key(|image| image.offset);
-    Ok(images)
+    Ok((images, source_id))
 }
 
 /// 校验镜像字节数与 SHA-256，返回归一化的小写摘要。
 fn verify_image(image: &F101Image, data: &[u8]) -> Result<String> {
     ensure!(
         data.len() as u64 == image.bytes as u64,
-        "F101 镜像 {} 的实际大小 {} 与声明的 bytes {} 不一致",
+        "F101 镜像 {} 的实际大小 {} 与加载时记录的 bytes {} 不一致",
         image.file,
         data.len(),
         image.bytes
@@ -381,91 +418,112 @@ fn is_simple_relative_file(name: &str) -> bool {
     !name.is_empty() && name.trim() == name && name != "." && name != ".." && !name.contains(['/', '\\', ':', '\0'])
 }
 
-fn is_sha256_hex(value: &str) -> bool {
-    value.len() == 64 && value.chars().all(|c| c.is_ascii_hexdigit())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::SocInfo;
     use std::io::Write;
 
-    const REAL_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S3\101\LuatOS-SoC_V1001_F101S3_101.soc";
+    const REAL_S3_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S3\101\LuatOS-SoC_V1001_F101S3_101.soc";
     const REAL_S4_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S4\101\LuatOS-SoC_V1001_F101S4_101.soc";
-    const IMAGE_PARTITIONS: [&str; 4] = ["bootloader", "app", "script", "res"];
-    const PARTITIONS: [(&str, u64, u64); 5] = [
-        ("bootloader", 0x00000, 0x10000),
-        ("app", 0x10000, 0x40000),
-        ("script", 0x50000, 0x20000),
-        ("res", 0x70000, 0x10000),
-        ("kv", 0xF0000, 0x10000),
+    /// SDK 101 布局（与 `projects/luatos/partitions/101.json` 一致）。
+    const TEST_PARTITIONS: [(&str, u64, u64); 7] = [
+        ("bootloader", 0x000000, 0x020000),
+        ("app", 0x020000, 0x380000),
+        ("script", 0x3A0000, 0x380000),
+        ("upgrade", 0x720000, 0x500000),
+        ("reserved", 0xC20000, 0x250000),
+        ("kv", 0xE70000, 0x010000),
+        ("littlefs", 0xE80000, 0x180000),
     ];
+    const TEST_SOURCE_ID: &str = "d456667e940e83a5ac3ee79c1c9767ae3ebc17db61c21525798b203cbd12cdf5";
 
-    fn image_data(partition: &str) -> Vec<u8> {
-        format!("{partition}-payload-for-f101-test").into_bytes()
-    }
-
-    fn image_file(partition: &str) -> String {
-        match partition {
-            "bootloader" => "bootloader.bin".to_string(),
-            "app" => "app.img".to_string(),
-            "script" => "script.bin".to_string(),
-            "res" => "default-regular.ttf".to_string(),
-            other => format!("{other}.bin"),
+    fn partitions_json() -> serde_json::Value {
+        let mut partitions = serde_json::Map::new();
+        for (name, offset, size) in TEST_PARTITIONS {
+            partitions.insert(name.to_string(), serde_json::json!({"offset": format!("0x{offset:06X}"), "size": format!("0x{size:06X}")}));
         }
-    }
-
-    fn partition_spec(name: &str) -> (u64, u64) {
-        let (_, offset, size) = PARTITIONS.iter().find(|(partition, _, _)| *partition == name).unwrap();
-        (*offset, *size)
-    }
-
-    /// 合法 F101 元数据：5 个分区，4 个角色镜像，kv 无镜像。
-    fn test_metadata() -> serde_json::Value {
-        let partitions: serde_json::Map<String, serde_json::Value> = PARTITIONS
-            .iter()
-            .map(|(name, offset, size)| (name.to_string(), serde_json::json!({"offset": offset, "size": size})))
-            .collect();
-        let images: Vec<serde_json::Value> = IMAGE_PARTITIONS
-            .iter()
-            .map(|name| {
-                let (offset, size) = partition_spec(name);
-                let data = image_data(name);
-                serde_json::json!({
-                    "partition": name,
-                    "file": image_file(name),
-                    "offset": offset,
-                    "size": size,
-                    "bytes": data.len(),
-                    "sha256": format!("{:x}", sha2::Sha256::digest(&data)),
-                })
-            })
-            .collect();
         serde_json::json!({
-            "format": F101_FORMAT,
-            "firmware_type": F101_FIRMWARE_TYPE,
-            "chip": {"type": "f101s3"},
-            "source_id": "f101-test-source",
-            "flash_size": 0x100000u64,
-            "erase_size": 0x1000u64,
-            "psram": {"base": 0x40000000u64, "size": 0x1000000u64, "shared_heap": {"base": "0x401d1000", "size": 14872576u64}},
+            "firmware_type": 101,
+            "flash_size": "0x1000000",
+            "erase_size": "0x1000",
+            "psram_base": "0x40000000",
+            "psram_size": "0x1000000",
             "partitions": partitions,
-            "images": images,
         })
     }
 
-    fn fixture_files() -> Vec<(String, Vec<u8>)> {
-        IMAGE_PARTITIONS.iter().map(|name| (image_file(name), image_data(name))).collect()
+    fn info_json(chip: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "chip": {"type": chip, "ram": {"total": 16384, "sys": 1024, "lua": 512}},
+            "rom": {
+                "file": "app.img",
+                "fs": {
+                    "filesystem": {"offset": "e80000", "size": 1536, "type": "lfs"},
+                    "script": {"offset": "3a0000", "size": 3584, "type": "luadb"},
+                    "kv": {"offset": "e70000", "size": 64, "type": "fskv"}
+                },
+                "version-bsp": "V1001"
+            },
+            "script": {"file": "script.bin", "lua": "5.3", "bitw": 64, "use-luac": true, "use-debug": true},
+            "fs": {"total_len": 256, "format_len": "1000"},
+            "user": {"log_br": "115200", "type": "soc"},
+            "download": {
+                "bl_addr": "0", "app_addr": "20000", "script_addr": "3a0000",
+                "nvm_addr": "e70000", "fskv_addr": "e70000", "fs_addr": "e80000",
+                "force_br": "115200"
+            },
+            "fota": {"full_addr": "720000", "fota_len": "500000"}
+        })
     }
 
-    /// 用给定 info.json 与附加文件构造最小 ZIP .soc。
-    fn write_soc(metadata: &serde_json::Value, files: &[(String, Vec<u8>)]) -> tempfile::NamedTempFile {
+    /// app 镜像里带启动行（SDK 把整行作为字面量编进只读段）。
+    fn app_image(source: Option<&str>) -> Vec<u8> {
+        let mut app = b"FARD\x02\x00\x00\x00app-payload-for-f101-test".to_vec();
+        if let Some(source) = source {
+            app.extend_from_slice(format!("\0F101_CSDK_BOOT board=air8607 model=F101S4 source={source}\n\0I/main LuatOS@F101S4 base 26.04 bsp V1001 64bit\n\0").as_bytes());
+        }
+        app
+    }
+
+    fn script_image() -> Vec<u8> {
+        b"script-image-for-f101-test".to_vec()
+    }
+
+    fn bootloader_image() -> Vec<u8> {
+        b"bootloader-image-for-f101-test".to_vec()
+    }
+
+    fn fixture_files(app: &[u8], script: Option<&[u8]>, bootloader: Option<&[u8]>) -> Vec<(String, Vec<u8>)> {
+        let mut files = vec![("app.img".to_string(), app.to_vec())];
+        if let Some(script) = script {
+            files.push(("script.bin".to_string(), script.to_vec()));
+        }
+        if let Some(bootloader) = bootloader {
+            files.push((F101_BOOTLOADER_FILE.to_string(), bootloader.to_vec()));
+        }
+        files
+    }
+
+    /// 默认夹具：S3 标准包，三个角色镜像齐全，app 带启动行。
+    fn fixture() -> (tempfile::NamedTempFile, F101Package) {
+        load_ok(
+            info_json("f101s3"),
+            partitions_json(),
+            &fixture_files(&app_image(Some(TEST_SOURCE_ID)), Some(&script_image()), Some(&bootloader_image())),
+        )
+    }
+
+    fn write_soc(info: &serde_json::Value, partitions: Option<&serde_json::Value>, files: &[(String, Vec<u8>)]) -> tempfile::NamedTempFile {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut writer = zip::ZipWriter::new(file.reopen().unwrap());
         let options = zip::write::SimpleFileOptions::default();
         writer.start_file("info.json", options).unwrap();
-        writer.write_all(&serde_json::to_vec(metadata).unwrap()).unwrap();
+        writer.write_all(&serde_json::to_vec(info).unwrap()).unwrap();
+        if let Some(partitions) = partitions {
+            writer.start_file(F101_PARTITIONS_FILE, options).unwrap();
+            writer.write_all(&serde_json::to_vec(partitions).unwrap()).unwrap();
+        }
         for (name, data) in files {
             writer.start_file(name.as_str(), options).unwrap();
             writer.write_all(data).unwrap();
@@ -474,414 +532,265 @@ mod tests {
         file
     }
 
-    fn load_with(metadata: serde_json::Value) -> (tempfile::NamedTempFile, Result<F101Package>) {
-        let file = write_soc(&metadata, &fixture_files());
-        let path = file.path().to_str().unwrap().to_string();
-        let result = SocArchive::open(&path).and_then(|mut archive| F101Package::load(&mut archive));
-        (file, result)
+    fn load(info: serde_json::Value, partitions: serde_json::Value, files: &[(String, Vec<u8>)]) -> Result<F101Package> {
+        load_result(info, Some(partitions), files)
     }
 
-    fn load_error(metadata: serde_json::Value) -> String {
-        let (_file, result) = load_with(metadata);
-        format!("{:#}", result.expect_err("应当拒绝该元数据"))
+    fn load_result(info: serde_json::Value, partitions: Option<serde_json::Value>, files: &[(String, Vec<u8>)]) -> Result<F101Package> {
+        let file = write_soc(&info, partitions.as_ref(), files);
+        SocArchive::open(file.path().to_str().unwrap()).and_then(|mut archive| F101Package::load(&mut archive))
     }
 
-    fn legacy_metadata() -> serde_json::Value {
-        serde_json::json!({
-            "version": 1,
-            "chip": {"type": "bk72xx"},
-            "rom": {"file": "luatos.bin"},
-            "script": {"file": "script.bin"},
-            "download": {"script_addr": "0x2fd000"}
-        })
+    fn load_ok(info: serde_json::Value, partitions: serde_json::Value, files: &[(String, Vec<u8>)]) -> (tempfile::NamedTempFile, F101Package) {
+        let file = write_soc(&info, Some(&partitions), files);
+        let package = SocArchive::open(file.path().to_str().unwrap())
+            .and_then(|mut archive| F101Package::load(&mut archive))
+            .expect("夹具应当通过校验");
+        (file, package)
     }
 
-    /// 真实 SDK 101 包：当前三镜像布局（reserved 无 res），元数据、分区、镜像与哈希全部校验通过。
+    fn load_error(info: serde_json::Value, partitions: serde_json::Value, files: &[(String, Vec<u8>)]) -> String {
+        format!("{:#}", load(info, partitions, files).expect_err("应当拒绝该固件包"))
+    }
+
+    /// 标准 S3 包：分区、镜像、source_id 与 PSRAM 都来自 info.json + partitions.json。
+    #[test]
+    fn standard_package_exposes_layout_and_images() {
+        let (_file, package) = fixture();
+        assert_eq!(package.chip_type(), "f101s3");
+        assert!(!package.is_s4());
+        assert_eq!(package.firmware_type(), 101);
+        assert_eq!(package.flash_size(), 16 * 1024 * 1024);
+        assert_eq!(package.erase_size(), 4096);
+        assert_eq!(
+            package.psram(),
+            Some(F101Psram {
+                base: 0x4000_0000,
+                size: 0x100_0000
+            })
+        );
+        assert_eq!(package.partitions().len(), 7);
+        assert_eq!(package.images().len(), 3);
+        assert_eq!(package.source_id(), Some(TEST_SOURCE_ID));
+        assert_eq!(package.partition("app").unwrap().offset, 0x020000);
+        assert_eq!(package.partition("littlefs").unwrap().end(), 0x1000000);
+        assert_eq!(package.image("app").unwrap().file, "app.img");
+        assert_eq!(package.image_by_file("script.bin").unwrap().partition, "script");
+        assert_eq!(package.image("bootloader").unwrap().bytes, bootloader_image().len() as u32);
+        assert_eq!(package.image("app").unwrap().bytes, app_image(Some(TEST_SOURCE_ID)).len() as u32);
+        assert!(package.image("res").is_none(), "reserved 不是 res，不应有 res 镜像");
+        assert!(package.image("upgrade").is_none());
+        package.require_run_images().expect("三镜像齐全");
+    }
+
+    /// 归档内容的 SHA-256 与加载时记录一致，重复读取也按记录复核。
+    #[test]
+    fn image_bytes_reads_and_rechecks() {
+        let (file, package) = fixture();
+        let mut archive = SocArchive::open(file.path().to_str().unwrap()).unwrap();
+        let app = package.image_bytes("app", &mut archive).unwrap();
+        assert_eq!(app, app_image(Some(TEST_SOURCE_ID)));
+        assert_eq!(format!("{:x}", Sha256::digest(&app)), package.image("app").unwrap().sha256);
+        assert!(format!("{:#}", package.image_bytes("kv", &mut archive).unwrap_err()).contains("kv"));
+    }
+
+    /// S4 包使用自己的 chip.type，布局仍由 partitions.json 决定。
+    #[test]
+    fn s4_package_is_recognized_by_chip_type() {
+        let files = fixture_files(&app_image(Some(TEST_SOURCE_ID)), Some(&script_image()), Some(&bootloader_image()));
+        let (_file, package) = load_ok(info_json("f101s4"), partitions_json(), &files);
+        assert!(package.is_s4());
+        assert_eq!(package.chip_type(), "f101s4");
+    }
+
+    /// 没有启动行的 app 镜像：source_id 为空，由上层（完整 run）报错，不在加载阶段拒绝。
+    #[test]
+    fn app_without_boot_banner_has_no_source_id() {
+        let files = fixture_files(&app_image(None), Some(&script_image()), Some(&bootloader_image()));
+        let (_file, package) = load_ok(info_json("f101s3"), partitions_json(), &files);
+        assert_eq!(package.source_id(), None);
+    }
+
+    #[test]
+    fn extracts_source_from_banner() {
+        let app = app_image(Some(TEST_SOURCE_ID));
+        assert_eq!(extract_source_id(&app).as_deref(), Some(TEST_SOURCE_ID));
+        // 旧固件的 `F101_BOOT` 行同样接受。
+        assert_eq!(extract_source_id(b"\0F101_BOOT board=x model=y source=abc123\n\0").as_deref(), Some("abc123"));
+        // 启动行里没有 source= 时不猜。
+        assert_eq!(extract_source_id(b"\0F101_CSDK_BOOT board=x model=y\n\0"), None);
+        assert_eq!(extract_source_id(b"no banner at all"), None);
+        // 标记之后的另一个字面量里的 source= 不能借用。
+        assert_eq!(extract_source_id(b"\0F101_CSDK_BOOT board=x\0source=other\0"), None);
+    }
+
+    /// 缺少 partitions.json 时给出可操作的错误，不把它当 legacy SOC。
+    #[test]
+    fn missing_partitions_file_is_reported() {
+        let files = fixture_files(&app_image(Some(TEST_SOURCE_ID)), Some(&script_image()), Some(&bootloader_image()));
+        let err = format!("{:#}", load_result(info_json("f101s3"), None, &files).expect_err("缺分区表应当失败"));
+        assert!(err.contains(F101_PARTITIONS_FILE), "{err}");
+    }
+
+    #[test]
+    fn rejects_non_f101_chip() {
+        let files = fixture_files(&app_image(None), Some(&script_image()), Some(&bootloader_image()));
+        for chip in ["air8101", "bk72xx"] {
+            let err = load_error(info_json(chip), partitions_json(), &files);
+            assert!(err.contains(chip), "错误应包含实际芯片名 {chip}: {err}");
+            assert!(err.contains("chip.type"), "{err}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_layout_header() {
+        let files = fixture_files(&app_image(None), Some(&script_image()), Some(&bootloader_image()));
+        let mut partitions = partitions_json();
+        partitions["firmware_type"] = serde_json::json!(102);
+        assert!(load_error(info_json("f101s3"), partitions, &files).contains("firmware_type"));
+        let mut partitions = partitions_json();
+        partitions["flash_size"] = serde_json::json!("0x0");
+        assert!(load_error(info_json("f101s3"), partitions, &files).contains("flash_size"));
+        let mut partitions = partitions_json();
+        partitions["erase_size"] = serde_json::json!("0x0");
+        assert!(load_error(info_json("f101s3"), partitions, &files).contains("erase_size"));
+        let mut partitions = partitions_json();
+        partitions.as_object_mut().unwrap().remove("firmware_type");
+        assert!(load_error(info_json("f101s3"), partitions, &files).contains("firmware_type"));
+    }
+
+    #[test]
+    fn rejects_partition_out_of_bounds_and_overflow() {
+        let files = fixture_files(&app_image(None), Some(&script_image()), Some(&bootloader_image()));
+        for (offset, size) in [("0xF00000", "0x200000"), ("0x1000000", "0x1000"), ("0xFFFFFFFFFFFFF000", "0x2000")] {
+            let mut partitions = partitions_json();
+            partitions["partitions"]["kv"] = serde_json::json!({"offset": offset, "size": size});
+            let err = load_error(info_json("f101s3"), partitions, &files);
+            assert!(err.contains("溢出") || err.contains("越界"), "offset {offset} size {size}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_and_empty_partitions() {
+        let files = fixture_files(&app_image(None), Some(&script_image()), Some(&bootloader_image()));
+        let mut partitions = partitions_json();
+        partitions["partitions"]["kv"] = serde_json::json!({"offset": "0xE80000", "size": "0x10000"});
+        assert!(load_error(info_json("f101s3"), partitions, &files).contains("重叠"));
+        let mut partitions = partitions_json();
+        partitions["partitions"] = serde_json::json!({});
+        assert!(load_error(info_json("f101s3"), partitions, &files).contains("未声明任何分区"));
+        let mut partitions = partitions_json();
+        partitions["partitions"]["kv"] = serde_json::json!({"offset": "0xE70000", "size": "0x0"});
+        assert!(load_error(info_json("f101s3"), partitions, &files).contains("size"));
+    }
+
+    /// 分区存在但镜像文件缺失：包不完整，加载阶段就失败。
+    #[test]
+    fn rejects_missing_role_file() {
+        let files = fixture_files(&app_image(None), None, Some(&bootloader_image()));
+        let err = load_error(info_json("f101s3"), partitions_json(), &files);
+        assert!(err.contains("script.bin"), "{err}");
+        assert!(err.contains("不在 .soc 归档中"), "{err}");
+    }
+
+    #[test]
+    fn rejects_image_larger_than_partition() {
+        let big_app = vec![0xA5u8; TEST_PARTITIONS[1].2 as usize + 1];
+        let files = fixture_files(&big_app, Some(&script_image()), Some(&bootloader_image()));
+        let err = load_error(info_json("f101s3"), partitions_json(), &files);
+        assert!(err.contains("超出分区"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unsafe_app_file_names() {
+        for name in ["../evil.bin", "/abs.bin", "dir/evil.bin", r"..\evil.bin", "C:/evil.bin", "..", ".", " evil.bin"] {
+            let mut info = info_json("f101s3");
+            info["rom"]["file"] = serde_json::json!(name);
+            let files = fixture_files(&app_image(None), Some(&script_image()), Some(&bootloader_image()));
+            let err = load_error(info, partitions_json(), &files);
+            assert!(err.contains("文件名不安全"), "accepted {name:?}: {err}");
+        }
+    }
+
+    /// 分区不存在时没有对应镜像，`require_run_images` 报出缺哪个分区。
+    #[test]
+    fn require_run_images_reports_missing_partition() {
+        let mut partitions = partitions_json();
+        partitions["partitions"].as_object_mut().unwrap().remove("script");
+        let files = fixture_files(&app_image(None), None, Some(&bootloader_image()));
+        let (_file, package) = load_ok(info_json("f101s3"), partitions, &files);
+        assert!(package.image("script").is_none());
+        let err = format!("{:#}", package.require_run_images().unwrap_err());
+        assert!(err.contains("script"), "{err}");
+    }
+
+    /// 分区里没有镜像的角色（kv/littlefs/upgrade/reserved）不会被凭空补一个镜像。
+    #[test]
+    fn only_role_partitions_carry_images() {
+        let (_file, package) = fixture();
+        for name in ["kv", "littlefs", "upgrade", "reserved"] {
+            assert!(package.image(name).is_none(), "{name} 不应有镜像");
+            assert!(package.partition(name).is_some(), "{name} 分区应当存在");
+        }
+    }
+
+    /// 真实 SDK S3 包：标准 info.json + partitions.json，三个镜像与启动标记全部可用。
     #[test]
     fn real_f101s3_soc_loads_and_validates() {
-        if !std::path::Path::new(REAL_SOC).exists() {
-            eprintln!("Skipping: {REAL_SOC} not found");
+        real_soc_loads(REAL_S3_SOC, false);
+    }
+
+    /// 真实 SDK S4 包：同一格式另一种型号。
+    #[test]
+    fn real_f101s4_soc_loads_and_validates() {
+        real_soc_loads(REAL_S4_SOC, true);
+    }
+
+    fn real_soc_loads(path: &str, s4: bool) {
+        if !std::path::Path::new(path).exists() {
+            eprintln!("Skipping: {path} not found");
             return;
         }
-        let info: SocInfo = crate::read_soc_info(REAL_SOC).expect("read_soc_info");
+        let info: SocInfo = crate::read_soc_info(path).expect("read_soc_info");
         assert_eq!(info.family(), ChipFamily::F101);
-        assert_eq!(info.script_bitw(), 64);
         assert_eq!(info.rom.file, "app.img");
         assert_eq!(info.script.file, "script.bin");
-        assert_eq!(info.download.bl_addr.as_deref(), Some("0x0"));
-        assert_eq!(info.download.app_addr.as_deref(), Some("0x20000"));
-        assert_eq!(info.download.script_addr.as_deref(), Some("0x3A0000"));
-        assert_eq!(info.download.fs_addr.as_deref(), Some("0xE80000"));
-        assert_eq!(info.download.fskv_addr.as_deref(), Some("0xE70000"));
+        assert_eq!(info.download.bl_addr.as_deref(), Some("0"));
+        assert_eq!(info.app_addr(), Some(0x020000));
+        assert_eq!(info.script_addr(), 0x3A0000);
+        assert_eq!(info.fs_addr(), Some(0xE80000));
+        assert_eq!(info.nvm_addr(), Some(0xE70000));
 
-        let mut archive = SocArchive::open(REAL_SOC).expect("SocArchive::open");
-        assert!(archive.info().f101_meta().is_some());
+        let mut archive = SocArchive::open(path).expect("SocArchive::open");
         let package = F101Package::load(&mut archive).expect("F101Package::load");
+        assert_eq!(package.is_s4(), s4);
+        assert_eq!(package.firmware_type(), 101);
         assert_eq!(package.flash_size(), 16 * 1024 * 1024);
         assert_eq!(package.erase_size(), 4096);
         assert_eq!(package.partitions().len(), 7);
-        assert_eq!(package.images().len(), 3, "当前 SDK 的 S3 包只有 bootloader/app/script 三个镜像");
+        assert_eq!(package.images().len(), 3, "SDK 包只有 bootloader/app/script 三个镜像");
         assert!(package.image("res").is_none(), "reserved 不是 res，不应有 res 镜像");
+        package.require_run_images().expect("完整 run 只要求 bootloader/app/script");
         assert_eq!(package.partition("app").unwrap().offset, 0x020000);
         assert_eq!(package.partition("script").unwrap().offset, 0x3A0000);
         assert_eq!(package.partition("kv").unwrap().offset, 0xE70000);
         assert_eq!(package.partition("littlefs").unwrap().offset, 0xE80000);
         assert_eq!(package.partition("littlefs").unwrap().end(), 0x1000000);
-        package.require_run_images().expect("S3 完整 run 只要求 bootloader/app/script");
-        assert_eq!(package.image("bootloader").unwrap().bytes, 40960);
 
         let bootloader = package.image_bytes("bootloader", &mut archive).expect("image_bytes");
         assert_eq!(bootloader.len(), 40960);
-        assert_eq!(format!("{:x}", sha2::Sha256::digest(&bootloader)), package.image("bootloader").unwrap().sha256);
-        assert_eq!(package.image_bytes("script", &mut archive).expect("script bytes").len(), 38480);
-        assert!(!package.image_bytes("app", &mut archive).expect("app bytes").is_empty());
-        assert_eq!(F101Package::load_from_soc(REAL_SOC).expect("load_from_soc").flash_size(), 16 * 1024 * 1024);
-    }
-
-    /// 真实 S4 101 包：3 个角色镜像、无 res，元数据与哈希全部校验通过。
-    #[test]
-    fn real_f101s4_soc_loads_and_validates() {
-        if !std::path::Path::new(REAL_S4_SOC).exists() {
-            eprintln!("Skipping: {REAL_S4_SOC} not found");
-            return;
-        }
-        let info: SocInfo = crate::read_soc_info(REAL_S4_SOC).expect("read_soc_info");
-        assert_eq!(info.family(), ChipFamily::F101);
-        assert_eq!(info.rom.file, "app.img");
-        assert_eq!(info.download.app_addr.as_deref(), Some("0x20000"));
-
-        let package = F101Package::load_from_soc(REAL_S4_SOC).expect("load_from_soc");
-        assert!(package.is_s4());
-        assert_eq!(package.partitions().len(), 7);
-        assert_eq!(package.images().len(), 3);
-        assert!(package.image("res").is_none());
-        package.require_run_images().expect("S3/S4 完整 run 都只需 bootloader/app/script");
-    }
-
-    /// S4 元数据使用自己的 format，且完整 run 不再要求 res 镜像。
-    #[test]
-    fn s4_metadata_uses_its_own_format() {
-        let mut metadata = test_metadata();
-        metadata["format"] = serde_json::json!(F101S4_FORMAT);
-        metadata["chip"] = serde_json::json!({"type": "f101s4"});
-        metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != "res");
-        let (_file, result) = load_with(metadata);
-        let package = result.expect("S4 元数据应当通过校验");
-        assert!(package.is_s4());
-        assert!(package.image("res").is_none());
-        package.require_run_images().expect("S4 完整 run 无需 res");
-    }
-
-    /// S3/S4 逐个缺 bootloader/app/script 都要报错；res 不在完整 run 的清单里。
-    #[test]
-    fn missing_run_image_is_reported_for_both_models() {
-        for (format, chip) in [(F101S3_FORMAT, "f101s3"), (F101S4_FORMAT, "f101s4")] {
-            for partition in F101_RUN_PARTITIONS {
-                let mut metadata = test_metadata();
-                metadata["format"] = serde_json::json!(format);
-                metadata["chip"] = serde_json::json!({"type": chip});
-                if chip == "f101s4" {
-                    metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != "res");
-                }
-                metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != partition);
-                let (_file, result) = load_with(metadata);
-                let package = result.expect("缺少必需镜像仍可加载");
-                assert!(package.image(partition).is_none());
-                let err = format!("{:#}", package.require_run_images().unwrap_err());
-                assert!(err.contains(partition), "{format} 缺少 {partition} 时应当报出分区名: {err}");
-            }
-        }
-    }
-
-    /// format 与芯片型号必须配套：错误必须同时给出实际 format 与 chip，便于定位。
-    #[test]
-    fn rejects_format_and_model_mismatch() {
-        for (format, chip) in [(F101S3_FORMAT, "f101s4"), (F101S4_FORMAT, "f101"), (F101S4_FORMAT, "f101s3")] {
-            let mut metadata = test_metadata();
-            metadata["format"] = serde_json::json!(format);
-            metadata["chip"] = serde_json::json!({"type": chip});
-            let err = load_error(metadata);
-            assert!(err.contains("格式/型号组合"), "format={format} chip={chip} 的错误缺少组合诊断: {err}");
-            assert!(err.contains(&format!("format={format}")), "format={format} chip={chip} 的错误缺少实际 format: {err}");
-            assert!(err.contains(&format!("chip={chip}")), "format={format} chip={chip} 的错误缺少实际 chip: {err}");
-        }
-    }
-
-    /// 非 F101 芯片即使带 S4 format 也报 chip.type，不产生误导性的格式/型号诊断。
-    #[test]
-    fn non_f101_chip_is_reported_as_chip_error() {
-        for chip in ["air8101", "bk72xx"] {
-            let mut metadata = test_metadata();
-            metadata["format"] = serde_json::json!(F101S4_FORMAT);
-            metadata["chip"] = serde_json::json!({"type": chip});
-            let err = load_error(metadata);
-            assert!(err.contains(chip), "错误应当包含实际芯片名 {chip}: {err}");
-            assert!(err.contains("chip.type"), "错误应当指向 chip.type: {err}");
-            assert!(!err.contains("不支持的 F101 SOC 格式"), "不应给出格式/型号诊断: {err}");
-        }
-    }
-
-    /// 合法包暴露分区、镜像查找与必需镜像检查。
-    #[test]
-    fn valid_package_exposes_partitions_and_images() {
-        let (_file, result) = load_with(test_metadata());
-        let package = result.expect("合法包应当通过校验");
-        assert_eq!(package.flash_size(), 0x100000);
-        assert_eq!(package.erase_size(), 0x1000);
-        assert_eq!(package.partitions().len(), PARTITIONS.len());
-        assert_eq!(package.partitions().first().unwrap().name, "bootloader");
-        let app = package.partition("app").unwrap();
-        assert_eq!((app.offset, app.size, app.end()), (0x10000, 0x40000, 0x50000));
-        assert!(app.contains(0x10000, 0x40000));
-        assert!(!app.contains(0x4FFFF, 0x2));
-        assert_eq!(package.image("app").unwrap().file, "app.img");
-        assert_eq!(package.image("app").unwrap().end(), 0x50000);
-        assert_eq!(package.image_by_file("script.bin").unwrap().partition, "script");
-        assert!(package.image("kv").is_none());
-        assert!(package.image("missing").is_none());
-        package.require_run_images().expect("res 之外的 3 个角色镜像齐全");
-        assert!(format!("{:#}", package.require_image("kv").unwrap_err()).contains("kv"));
-        assert_eq!(package.info().source_id.as_deref(), Some("f101-test-source"));
-    }
-
-    /// F101S3 使用 64 位 luac（SDK 链接 luat_inline_libs_64bit_size32.c）。
-    #[test]
-    fn f101_defaults_to_64_bit_luac() {
-        let info: F101Info = serde_json::from_value(test_metadata()).unwrap();
-        let soc = SocInfo::from_f101(info).unwrap();
-        assert_eq!(soc.family(), ChipFamily::F101);
-        assert_eq!(soc.script_bitw(), 64);
-        assert!(soc.f101_meta().is_some());
-    }
-
-    #[test]
-    fn image_bytes_reads_and_rechecks() {
-        let file = write_soc(&test_metadata(), &fixture_files());
-        let mut archive = SocArchive::open(file.path().to_str().unwrap()).unwrap();
-        let package = F101Package::load(&mut archive).unwrap();
-        assert_eq!(package.image_bytes("app", &mut archive).unwrap(), image_data("app"));
-        assert!(format!("{:#}", package.image_bytes("kv", &mut archive).unwrap_err()).contains("kv"));
-    }
-
-    #[test]
-    fn rejects_bad_sha256() {
-        let mut metadata = test_metadata();
-        metadata["images"][1]["sha256"] = serde_json::json!("0".repeat(64));
-        let err = load_error(metadata);
-        assert!(err.contains("SHA-256"), "{err}");
-    }
-
-    #[test]
-    fn rejects_invalid_sha256_format() {
-        let mut metadata = test_metadata();
-        metadata["images"][1]["sha256"] = serde_json::json!("not-a-hash");
-        let err = load_error(metadata);
-        assert!(err.contains("sha256"), "{err}");
-    }
-
-    #[test]
-    fn rejects_bytes_mismatch() {
-        let mut metadata = test_metadata();
-        let declared = image_data("app").len() as u64;
-        metadata["images"][1]["bytes"] = serde_json::json!(declared + 1);
-        let err = load_error(metadata);
-        assert!(err.contains("不一致"), "{err}");
-    }
-
-    #[test]
-    fn rejects_image_larger_than_partition() {
-        let mut metadata = test_metadata();
-        metadata["images"][1]["bytes"] = serde_json::json!(0x40001u64);
-        let err = load_error(metadata);
-        assert!(err.contains("超出分区"), "{err}");
-    }
-
-    #[test]
-    fn rejects_partition_out_of_bounds_and_overflow() {
-        for (offset, size) in [(0xF0000u64, 0x20000u64), (0x100000u64, 0x1000u64), (u64::MAX - 0xFFF, 0x2000u64)] {
-            let mut metadata = test_metadata();
-            metadata["partitions"]["kv"] = serde_json::json!({"offset": offset, "size": size});
-            let err = load_error(metadata);
-            assert!(err.contains("溢出") || err.contains("越界"), "offset {offset:#x} size {size:#x}: {err}");
-        }
-    }
-
-    #[test]
-    fn rejects_overlapping_partitions() {
-        let mut metadata = test_metadata();
-        metadata["partitions"]["kv"] = serde_json::json!({"offset": 0x78000, "size": 0x10000});
-        let err = load_error(metadata);
-        assert!(err.contains("重叠"), "{err}");
-        let mut metadata = test_metadata();
-        metadata["partitions"]["script"] = serde_json::json!({"offset": 0x20000, "size": 0x20000});
-        let err = load_error(metadata);
-        assert!(err.contains("重叠"), "{err}");
-    }
-
-    #[test]
-    fn rejects_image_partition_mismatch() {
-        let mut metadata = test_metadata();
-        metadata["images"][1]["offset"] = serde_json::json!(0x20000);
-        assert!(load_error(metadata).contains("offset"));
-        let mut metadata = test_metadata();
-        metadata["images"][1]["size"] = serde_json::json!(0x30000);
-        assert!(load_error(metadata).contains("size"));
-        let mut metadata = test_metadata();
-        metadata["images"][1]["partition"] = serde_json::json!("missing");
-        assert!(load_error(metadata).contains("未声明的分区"));
-    }
-
-    #[test]
-    fn rejects_unsafe_image_file_names() {
-        for name in ["../evil.bin", "/abs.bin", "dir/evil.bin", r"..\evil.bin", "C:/evil.bin", "..", ".", " evil.bin"] {
-            let mut metadata = test_metadata();
-            metadata["images"][1]["file"] = serde_json::json!(name);
-            let err = load_error(metadata);
-            assert!(err.contains("文件名不安全"), "accepted {name:?}: {err}");
-        }
-    }
-
-    #[test]
-    fn rejects_missing_image_file() {
-        let metadata = test_metadata();
-        let files: Vec<(String, Vec<u8>)> = fixture_files().into_iter().filter(|(name, _)| name != "default-regular.ttf").collect();
-        let file = write_soc(&metadata, &files);
-        let mut archive = SocArchive::open(file.path().to_str().unwrap()).unwrap();
-        let err = format!("{:#}", F101Package::load(&mut archive).unwrap_err());
-        assert!(err.contains("不存在于 .soc 归档中"), "{err}");
-    }
-
-    /// 旧 S3 包里的 res 镜像不参与完整 run：没有 res 也必须能通过必需镜像检查。
-    #[test]
-    fn s3_run_images_do_not_require_res() {
-        let mut metadata = test_metadata();
-        metadata["images"].as_array_mut().unwrap().retain(|image| image["partition"] != "res");
-        let (_file, result) = load_with(metadata);
-        let package = result.expect("缺少 res 镜像仍可加载");
-        assert!(package.image("res").is_none());
-        package.require_run_images().expect("S3 完整 run 不要求 res");
-    }
-
-    #[test]
-    fn rejects_duplicate_images_for_one_partition() {
-        let mut metadata = test_metadata();
-        let duplicate = metadata["images"][1].clone();
-        metadata["images"].as_array_mut().unwrap().push(duplicate);
-        let err = load_error(metadata);
-        assert!(err.contains("多个镜像"), "{err}");
-    }
-
-    #[test]
-    fn rejects_bad_header() {
-        let mut metadata = test_metadata();
-        metadata["format"] = serde_json::json!("f101s3-partitioned-soc-v2");
-        assert!(load_error(metadata).contains("不支持的 F101 SOC 格式"));
-        let mut metadata = test_metadata();
-        metadata["chip"] = serde_json::json!({"type": "air8101"});
-        assert!(load_error(metadata).contains("chip.type"));
-        let mut metadata = test_metadata();
-        metadata["firmware_type"] = serde_json::json!(102);
-        assert!(load_error(metadata).contains("firmware_type"));
-        let mut metadata = test_metadata();
-        metadata["flash_size"] = serde_json::json!(0);
-        assert!(load_error(metadata).contains("flash_size"));
-        let mut metadata = test_metadata();
-        metadata["erase_size"] = serde_json::json!(0);
-        assert!(load_error(metadata).contains("erase_size"));
-    }
-
-    /// 分区偏移写成十六进制字符串也接受（与 partitions.json 风格一致）。
-    #[test]
-    fn accepts_hex_partition_fields() {
-        let mut metadata = test_metadata();
-        metadata["partitions"]["app"] = serde_json::json!({"offset": "0x10000", "size": "0x40000"});
-        metadata["images"][1]["offset"] = serde_json::json!("0x10000");
-        metadata["images"][1]["size"] = serde_json::json!("0x40000");
-        let (_file, result) = load_with(metadata);
-        let package = result.expect("十六进制字符串偏移应当被接受");
-        assert_eq!(package.partition("app").unwrap().size, 0x40000);
-    }
-
-    /// 声明为大写 SHA-256 也接受，校验后归一化为小写摘要。
-    #[test]
-    fn accepts_uppercase_declared_sha256() {
-        let mut metadata = test_metadata();
-        let declared = metadata["images"][1]["sha256"].as_str().unwrap().to_ascii_uppercase();
-        metadata["images"][1]["sha256"] = serde_json::json!(declared);
-        let (_file, result) = load_with(metadata);
-        let package = result.expect("大写 SHA-256 应当被接受");
-        assert_eq!(package.image("app").unwrap().sha256, format!("{:x}", sha2::Sha256::digest(image_data("app"))));
-    }
-
-    #[test]
-    fn rejects_missing_metadata_fields() {
-        for field in ["format", "firmware_type", "flash_size", "partitions", "images"] {
-            let mut metadata = test_metadata();
-            metadata.as_object_mut().unwrap().remove(field);
-            let err = load_error(metadata);
-            assert!(err.contains(field), "缺少 {field} 时应当报错: {err}");
-        }
-    }
-
-    /// 未声明任何分区/镜像时直接报错。
-    #[test]
-    fn rejects_empty_partitions_and_images() {
-        let mut metadata = test_metadata();
-        metadata["partitions"] = serde_json::json!({});
-        assert!(load_error(metadata).contains("未声明任何分区"));
-        let mut metadata = test_metadata();
-        metadata["images"] = serde_json::json!([]);
-        assert!(load_error(metadata).contains("未声明任何镜像"));
-    }
-
-    #[test]
-    fn legacy_soc_still_parses_without_f101_metadata() {
-        let files = vec![("luatos.bin".to_string(), vec![1u8, 2, 3]), ("script.bin".to_string(), vec![4u8, 5])];
-        let file = write_soc(&legacy_metadata(), &files);
-        let path = file.path().to_str().unwrap();
-        let info = crate::read_soc_info(path).expect("legacy read_soc_info");
-        assert_eq!(info.family(), ChipFamily::Bk72xx);
-        assert!(info.f101_meta().is_none());
-        assert_eq!(info.rom.file, "luatos.bin");
-        assert_eq!(info.script_addr(), 0x2FD000);
-
-        let mut archive = SocArchive::open(path).expect("legacy SocArchive::open");
-        assert!(archive.info().f101_meta().is_none());
-        assert_eq!(archive.read("luatos.bin").unwrap(), vec![1, 2, 3]);
-        assert!(F101Package::load(&mut archive).is_err(), "legacy SOC 不能被当作 F101 包");
-    }
-
-    /// legacy SOC 缺 rom/script/download 仍然失败，F101 支持不放宽必填校验。
-    #[test]
-    fn legacy_soc_missing_required_fields_still_fails() {
-        for field in ["rom", "script", "download"] {
-            let mut metadata = legacy_metadata();
-            metadata.as_object_mut().unwrap().remove(field);
-            let file = write_soc(&metadata, &[]);
-            let path = file.path().to_str().unwrap();
-            let err = format!("{:#}", crate::read_soc_info(path).expect_err("缺字段应当失败"));
-            assert!(err.contains(field), "缺少 {field} 时应当报错: {err}");
-            assert!(SocArchive::open(path).is_err(), "缺少 {field} 时 SocArchive::open 应当失败");
-        }
-    }
-
-    /// 非 F101 芯片即使带 format 标记也不会走 F101 分支，仍按 header 校验拒绝。
-    #[test]
-    fn format_marker_does_not_bypass_chip_check() {
-        let mut metadata = test_metadata();
-        metadata["chip"] = serde_json::json!({"type": "bk72xx"});
-        let file = write_soc(&metadata, &fixture_files());
-        let err = format!("{:#}", SocArchive::open(file.path().to_str().unwrap()).err().expect("chip 不匹配应当失败"));
-        assert!(err.contains("chip.type"), "{err}");
-    }
-
-    /// chip 为 f101s3 时优先按 F101 解析，不会当作 legacy SOC 通过。
-    #[test]
-    fn f101_chip_is_never_parsed_as_legacy() {
-        let mut metadata = legacy_metadata();
-        metadata["chip"] = serde_json::json!({"type": "f101"});
-        let file = write_soc(&metadata, &[]);
-        let err = format!("{:#}", crate::read_soc_info(file.path().to_str().unwrap()).expect_err("F101 芯片名应当走 F101 校验"));
-        assert!(err.contains("F101"), "{err}");
+        assert_eq!(package.image("bootloader").unwrap().bytes, 40960);
+        let app = package.image_bytes("app", &mut archive).expect("app bytes");
+        assert!(!app.is_empty());
+        // 启动身份来自 app.img 里的启动行，与真机启动日志一致。
+        let source = package.source_id().expect("app.img 应当带 F101_CSDK_BOOT 启动行");
+        assert_eq!(source.len(), 64, "source 应为 64 位十六进制: {source}");
+        assert!(source.chars().all(|c| c.is_ascii_hexdigit()), "{source}");
+        let script = package.image_bytes("script", &mut archive).expect("script bytes");
+        assert!(!script.is_empty());
+        // PSRAM 容量随型号不同：S3 16 MiB，S4 32 MiB。
+        let psram = package.psram().expect("partitions.json 应当带 PSRAM 参数");
+        assert_eq!(psram.base, 0x4000_0000);
+        assert_eq!(psram.size, if s4 { 0x200_0000 } else { 0x100_0000 });
     }
 }

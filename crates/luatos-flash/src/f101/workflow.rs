@@ -9,7 +9,7 @@
 //!    （res 只在显式写 res 时使用，完整 run 不写）；
 //! 4. 能力足够时不得访问 FEL；协议版本高于 2、端口打开失败等配置/兼容错误直接返回，不降级。
 //!
-//! F101S3/S4 的完整 run 一致：只要求分区读写、只写 app/script（旧 S3 包的 res 会被忽略）。
+//! F101S3/S4 的完整 run 一致：只要求分区读写、只写 app/script（101 布局没有 res 镜像，`reserved` 不写）。
 //! F101S4 没有 FEL 恢复路径：握手失败或能力不足时直接返回含 `F101S4` 的错误，
 //! 绝不枚举 FEL、绝不写 SPI NOR；`bootloader_only` 对 S4 在访问任何硬件之前就被拒绝。
 //!
@@ -27,10 +27,11 @@
 //! 不重开串口）；否则有控制器时全自动（CH3 EN / CH4 FEL），没有控制器时在同一条命令里通过
 //! [`ProgressCallback`] 给出人工操作提示并继续等待，而不是要求用户换一条命令。
 //!
-//! 启动证据只认 `F101_BOOT`/`F101_CSDK_BOOT source=<source_id>` 与
-//! `F101_UART_READY`/`F101_CSDK_READY`（两代标记都接受，就绪标记不能由启动行顶替）；
-//! `F101CTL HASHFW` 已停用，因此不作为任何判定条件。控制器/设备的 ACK 也不等于硬件状态，
-//! 最终都以 UART HELLO 与 FEL 枚举复查为准。
+//! 启动证据只认 `F101_BOOT`/`F101_CSDK_BOOT source=<source_id>` 加就绪证据：显式标记
+//! `F101_UART_READY`/`F101_CSDK_READY`，或标准 `luat_main()` 打印的 `LuatOS@<型号>` 版本行
+//! （用户烧自定义脚本、不含 CSDK 就绪标记时仍能确认新固件已运行）；`source_id` 从 app 镜像
+//! 的启动行提取，不写在包元数据里。`F101CTL HASHFW` 已停用，因此不作为任何判定条件。
+//! 控制器/设备的 ACK 也不等于硬件状态，最终都以 UART HELLO 与 FEL 枚举复查为准。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -44,7 +45,7 @@ use crate::f101::controller::{ChannelPair, Controller, ResetControl, EN_FEL_HOLD
 use crate::f101::fel::{is_retryable, FelSelector};
 use crate::f101::uart::{
     BootMarkers, EraseReport, HelloInfo, ProtocolVersionError, SerialLink, UartLoader, UartTiming, WriteReport, CAP_DEVICE_CONTROL, CAP_MAINTENANCE, CAP_PARTITION, DEFAULT_BAUD,
-    SUPPORTED_BAUDS,
+    READY_EVIDENCE, SUPPORTED_BAUDS,
 };
 use crate::f101::RUN_REQUIRED_CAPABILITIES;
 use crate::{FlashProgress, ProgressCallback};
@@ -293,7 +294,6 @@ impl F101Request<'_> {
         match self {
             Self::Run { .. } => RUN_REQUIRED_CAPABILITIES,
             Self::Script { .. } => CAP_PARTITION,
-            Self::WritePartition { partition, .. } if *partition == "res" => CAP_PARTITION | CAP_MAINTENANCE,
             Self::WritePartition { .. } => CAP_PARTITION,
             Self::ErasePartitions { .. } => CAP_PARTITION,
             Self::BootloaderOnly => 0,
@@ -485,7 +485,7 @@ pub struct BootRecord {
     pub source_id: String,
     /// 启动行（`F101_BOOT` 或 `F101_CSDK_BOOT`）的 `source=` 实际值（已与期望比对）。
     pub boot_source: String,
-    /// 是否捕获就绪标记（`F101_UART_READY` 或 `F101_CSDK_READY`）。
+    /// 是否捕获就绪证据（`F101_UART_READY`/`F101_CSDK_READY` 或 `LuatOS@` 版本行）。
     pub ready: bool,
     /// 复位来源。
     pub reset: ResetSource,
@@ -646,15 +646,17 @@ impl Plan {
                 package
                     .require_run_images()
                     .with_context(|| format!("F101 完整刷机需要固件包内的 {} 镜像", run_image_list()))?;
-                let source = package.info().source_id.as_deref().unwrap_or("").trim();
-                ensure!(!source.is_empty(), "F101 固件包 info.json 缺少 source_id，无法核对启动标记 source=<source_id>");
+                ensure!(
+                    package.source_id().is_some_and(|source| !source.trim().is_empty()),
+                    "无法从 app.img 提取启动标记 source_id（没有 F101_CSDK_BOOT/F101_BOOT 启动行），无法核对刷机后的启动身份"
+                );
                 // 整包（含 bootloader）在任何硬件动作之前读完并按元数据核对 SHA-256。
                 let bootloader = package.image_bytes("bootloader", archive)?;
                 let (script, script_custom) = match script_overlay {
                     Some(bytes) => (custom_image(package, "script", bytes)?, true),
                     None => (package.image_bytes("script", archive)?, false),
                 };
-                // 顺序固定：app → script（可选自定义镜像）；旧 S3 包的 res 仍可解析但不参与 run。
+                // 顺序固定：app → script（可选自定义镜像）；101 布局的 res 位置是保留区，不写。
                 let writes = vec![
                     PlannedWrite {
                         partition: "app".to_string(),
@@ -695,8 +697,8 @@ impl Plan {
             F101Request::WritePartition { partition, image } => {
                 let partition = *partition;
                 ensure!(
-                    matches!(partition, "app" | "script" | "kv" | "littlefs" | "res"),
-                    "F101 只支持写 app/script/kv/littlefs/res 分区，收到 {partition}"
+                    matches!(partition, "app" | "script" | "kv" | "littlefs"),
+                    "F101 只支持写 app/script/kv/littlefs 分区，收到 {partition}（101 布局没有 res，升级暂存区不对外开放）"
                 );
                 let (image, custom) = match image {
                     Some(bytes) => {
@@ -779,7 +781,7 @@ pub fn execute(
         _ => options.validate()?,
     };
     let plan = Plan::prepare(&request, package, archive)?;
-    let mut report = F101Report::new(request.name(), &config, package.info().source_id.clone());
+    let mut report = F101Report::new(request.name(), &config, package.source_id().map(str::to_string));
     let controller = match config.control_port.as_deref() {
         Some(port) => Some(backend.open_controller(port).with_context(|| format!("打开 F101 控制器串口 {port} 失败"))?),
         None => None,
@@ -828,7 +830,7 @@ fn finish(report: F101Report, outcome: Result<()>, cleanup: Result<()>, on_progr
 }
 
 /// 整包刷机：S3 必要时 FEL 只修 Bootloader，随后 UART 写 app/script 并验证启动标记；
-/// S4 不走 FEL，同样只写 app/script（旧 S3 包的 res 不参与 run）。
+/// S4 不走 FEL，同样只写 app/script。
 pub fn run(package: &F101Package, archive: &mut SocArchive, options: &F101Options, on_progress: &ProgressCallback, cancel: Arc<AtomicBool>) -> Result<F101Report> {
     execute(&mut F101Hardware, F101Request::Run { script_overlay: None }, package, archive, options, on_progress, cancel)
 }
@@ -1320,8 +1322,8 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// 复位并等待启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<source_id>` 与就绪标记
-    /// `F101_UART_READY`/`F101_CSDK_READY`（两代标记都接受）。
+    /// 复位并等待启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<source_id>` 与就绪证据：
+    /// 显式标记 `F101_UART_READY`/`F101_CSDK_READY`，或 `luat_main()` 打印的 `LuatOS@<型号>` 版本行。
     ///
     /// 优先设备 `RESET`（可选能力），否则用目标串口 RTS 脉冲，再次是控制器 EN 脉冲，
     /// 最后才是人工复位。`RESET` 失败不算致命：设备在 `COMMIT` 后本来就会自动启动，
@@ -1333,7 +1335,7 @@ impl Session<'_> {
             .source_id
             .clone()
             .filter(|value| !value.trim().is_empty())
-            .context("F101 固件包缺少 source_id，无法核对启动标记")?;
+            .context("app.img 缺少启动行，无法核对启动标记 source=<source_id>")?;
         let mut loader = self.loader.take().context("尚未建立 F101 串口加载器会话")?;
         let hello = self.hello.context("尚未与 F101 串口加载器握手")?;
         // 先清掉复位前的控制台内容，避免把上一轮启动的标记当成本次证据。
@@ -1367,7 +1369,7 @@ impl Session<'_> {
         self.emit(
             100.0,
             &format!(
-                "启动证据：source={} + 就绪标记（F101_CSDK_BOOT/READY 或旧 F101_BOOT/UART_READY；复位来源 {}）",
+                "启动证据：source={} + 就绪证据（{READY_EVIDENCE}；复位来源 {}）",
                 markers.boot_source,
                 match reset {
                     ResetSource::Device => "设备 RESET",
@@ -1439,8 +1441,6 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Mutex;
 
-    use sha2::{Digest, Sha256};
-
     use super::*;
     use crate::f101::controller::{ControllerLink, OP_OFF, OP_ON};
     use crate::f101::fel::FelProbeError;
@@ -1459,14 +1459,10 @@ mod tests {
     const FLASH_SIZE: u64 = 0x100_0000;
     const APP_LIMIT: u32 = 0x38_0000;
     const SOURCE_ID: &str = "f101-workflow-test";
-    /// 完整能力：分区写 + res 维护写 + 设备 RESET（维护写只供显式 res 写入，不参与 run）。
+    /// 完整能力：分区写 + 维护写 + 设备 RESET（维护写只供协议层维护写，不参与 run）。
     const FULL_CAPABILITIES: u32 = CAP_PARTITION | CAP_MAINTENANCE | CAP_DEVICE_CONTROL;
-    /// 完整 run 的最低能力：只要有分区读写（不需要 res 维护写）。
+    /// 完整 run 的最低能力：只要有分区读写。
     const NO_RESET_CAPABILITIES: u32 = CAP_PARTITION;
-
-    fn sha256_hex(data: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(data))
-    }
 
     /// 能通过 `egon_image_valid` 的 8192 字节 eGON 镜像（`jal x0, 0x40`）。
     fn egon_bootloader() -> Vec<u8> {
@@ -1499,11 +1495,11 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            Self::with_images(&["bootloader", "app", "script", "res"])
+            Self::with_images(&["bootloader", "app", "script"])
         }
 
-        /// F101S4 测试夹具：只替换 S4 必需的差异——format/chip 换成 S4 值、res 分区改名 reserved，
-        /// 镜像只生成 bootloader/app/script。kv/littlefs 等偏移沿用 S3 测试布局，本用例不使用。
+        /// F101S4 测试夹具：chip.type 换成 S4，`res` 那段几何改名为 `reserved`，
+        /// 其余分区几何沿用同一份 101 布局。
         fn s4() -> Self {
             Self::build(&["bootloader", "app", "script"], Some(SOURCE_ID), "f101s4")
         }
@@ -1512,54 +1508,52 @@ mod tests {
             Self::build(names, Some(SOURCE_ID), "f101s3")
         }
 
+        /// `names` 只挑角色镜像（bootloader/app/script，其它名字忽略）；`source_id` 决定
+        /// app 镜像里是否带 `F101_CSDK_BOOT … source=` 启动行。
         fn build(names: &[&str], source_id: Option<&str>, chip_type: &str) -> Self {
             let s4 = chip_type.eq_ignore_ascii_case("f101s4");
             let bootloader = egon_bootloader();
-            let app = vec![0x11u8; 8192];
+            let mut app = vec![0x11u8; 8192];
+            if let Some(source) = source_id {
+                app.extend_from_slice(format!("\0F101_CSDK_BOOT board=air8607 model={chip_type} source={source}\n\0").as_bytes());
+            }
             let script = b"script-image-for-f101-workflow".to_vec();
-            let res = b"res-image-for-f101-workflow".to_vec();
-            let files: [(&str, &str, &Vec<u8>); 4] = [
-                ("bootloader", "bootloader.bin", &bootloader),
-                ("app", "app.img", &app),
-                ("script", "script.bin", &script),
-                ("res", "default-regular.ttf", &res),
-            ];
+            let files: [(&str, &str, &Vec<u8>); 3] = [("bootloader", "bootloader.bin", &bootloader), ("app", "app.img", &app), ("script", "script.bin", &script)];
             let mut partitions = serde_json::Map::new();
             for (name, offset, size) in TEST_PARTITIONS {
+                // 角色分区只按 `names` 生成（缺哪个角色，包就真的没有那个分区/镜像）。
+                if matches!(name, "bootloader" | "app" | "script") && !names.contains(&name) {
+                    continue;
+                }
                 // S4 没有 res 分区：同一段几何改名为 reserved。
                 let name = if s4 && name == "res" { "reserved" } else { name };
-                partitions.insert(name.to_string(), serde_json::json!({"offset": offset, "size": size}));
+                partitions.insert(name.to_string(), serde_json::json!({"offset": format!("0x{offset:X}"), "size": format!("0x{size:X}")}));
             }
-            let images: Vec<serde_json::Value> = files
-                .iter()
-                .filter(|(partition, ..)| names.contains(partition))
-                .map(|(partition, file, data)| {
-                    let (_, offset, size) = TEST_PARTITIONS.iter().find(|(name, ..)| name == partition).expect("测试分区存在");
-                    serde_json::json!({
-                        "partition": partition,
-                        "file": file,
-                        "offset": offset,
-                        "size": size,
-                        "bytes": data.len(),
-                        "sha256": sha256_hex(data),
-                    })
-                })
-                .collect();
-            let metadata = serde_json::json!({
-                "format": if s4 { "f101s4-partitioned-soc-v1" } else { "f101s3-partitioned-soc-v1" },
+            let layout = serde_json::json!({
                 "firmware_type": 101,
-                "chip": {"type": chip_type},
-                "source_id": source_id,
-                "flash_size": FLASH_SIZE,
+                "flash_size": format!("0x{FLASH_SIZE:X}"),
+                "erase_size": "0x1000",
                 "partitions": partitions,
-                "images": images,
+            });
+            let info = serde_json::json!({
+                "version": 1,
+                "chip": {"type": chip_type},
+                "rom": {"file": "app.img"},
+                "script": {"file": "script.bin", "lua": "5.3", "bitw": 64},
+                "download": {"bl_addr": "0", "app_addr": "20000", "script_addr": "3A0000"},
+                "user": {"log_br": "115200", "type": "soc"},
             });
 
             let file = tempfile::NamedTempFile::new().unwrap();
             let mut writer = zip::ZipWriter::new(file.reopen().unwrap());
             let options = zip::write::SimpleFileOptions::default();
-            writer.start_file("info.json", options).unwrap();
-            writer.write_all(&serde_json::to_vec(&metadata).unwrap()).unwrap();
+            for (name, data) in [
+                ("info.json", serde_json::to_vec(&info).unwrap()),
+                (luatos_soc::F101_PARTITIONS_FILE, serde_json::to_vec(&layout).unwrap()),
+            ] {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(&data).unwrap();
+            }
             for (partition, file_name, data) in files {
                 if names.contains(&partition) {
                     writer.start_file(file_name, options).unwrap();
@@ -2384,12 +2378,10 @@ mod tests {
         assert_eq!(state.loader_opens, 3, "低能力会话 + FEL 后重连 + 一次 COMMIT 后重连");
     }
 
-    /// S3/S4 完整 run 一致：只有分区读写也能成功，旧包的 res 不写，且完全不碰 FEL。
-    /// 若 S3 Run 又要求 res 维护写，这条测试会立刻失败。
+    /// S3/S4 完整 run 一致：只有分区读写也能成功，且完全不碰 FEL。
     #[test]
     fn s3_run_with_only_partition_capability_ignores_res_and_fel() {
         let fixture = Fixture::new();
-        assert!(fixture.package.image("res").is_some(), "夹具保留旧 S3 包的 res 镜像");
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
         let (progress, _log) = progress_log();
@@ -2416,14 +2408,12 @@ mod tests {
         assert!(state.bootloader_flashes.is_empty());
     }
 
-    /// 完整 run 只要分区读写；显式写 res 的维护写要求保留。
+    /// 完整 run 与单分区写入都只要分区读写能力。
     #[test]
-    fn run_requires_partition_only_but_explicit_res_still_needs_maintenance() {
+    fn run_requires_partition_only() {
         assert_eq!(F101Request::Run { script_overlay: None }.required_capabilities(), CAP_PARTITION);
-        assert_eq!(
-            F101Request::WritePartition { partition: "res", image: None }.required_capabilities(),
-            CAP_PARTITION | CAP_MAINTENANCE
-        );
+        assert_eq!(F101Request::WritePartition { partition: "app", image: None }.required_capabilities(), CAP_PARTITION);
+        assert_eq!(F101Request::Script { overlay: None }.required_capabilities(), CAP_PARTITION);
     }
 
     // ─── F101S4：只写 app/script，禁止 FEL ───
@@ -3078,11 +3068,11 @@ mod tests {
         assert_eq!(backend.log.borrow().writes[0].bytes, overlay.len());
     }
 
-    /// 自定义镜像只允许 script/littlefs/kv；app/res 的自定义镜像在硬件前就拒绝。
+    /// 自定义镜像只允许 script/littlefs/kv；app 的自定义镜像、101 布局里不存在的 res 都在硬件前拒绝。
     #[test]
     fn custom_image_is_rejected_for_app_and_res_before_hardware() {
         let fixture = Fixture::new();
-        for partition in ["app", "res"] {
+        for (partition, needle) in [("app", "自定义镜像只允许写"), ("res", "只支持写")] {
             let mut archive = fixture.archive();
             let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
             let (progress, _log) = progress_log();
@@ -3099,8 +3089,8 @@ mod tests {
                 &progress,
                 Arc::clone(&cancel),
             )
-            .expect_err("app/res 的自定义镜像必须被拒绝");
-            assert!(format!("{error:#}").contains("自定义镜像只允许写"), "{error:#}");
+            .expect_err("app/res 的写入必须被拒绝");
+            assert!(format!("{error:#}").contains(needle), "{partition}: {error:#}");
             let state = backend.log.borrow();
             assert_eq!(state.loader_opens, 0, "硬件前拒绝");
         }
@@ -3243,11 +3233,10 @@ mod tests {
         assert_eq!(backend.log.borrow().loader_opens, 0, "缺端口时不得打开串口");
     }
 
-    /// 旧 S3 包没有 res 镜像也能完整 run：只写 app/script，硬件前不因 res 报错。
+    /// 三个角色镜像齐全的包直接 run：只写 app/script，硬件前不因额外分区报错。
     #[test]
     fn run_accepts_s3_package_without_res_image() {
         let fixture = Fixture::with_images(&["bootloader", "app", "script"]);
-        assert!(fixture.package.image("res").is_none(), "夹具故意没有 res");
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
         let (progress, _log) = progress_log();
@@ -3261,7 +3250,7 @@ mod tests {
             &progress,
             Arc::clone(&cancel),
         )
-        .expect("缺 res 的旧 S3 包也能 run");
+        .expect("三镜像包可以 run");
 
         assert_eq!(report.writes.len(), 2, "只写 app/script");
         let state = backend.log.borrow();

@@ -2,55 +2,71 @@
 
 ## 适用范围与验证状态
 
-- 目标芯片：
-  - F101S3：`info.json` 的 `chip.type` 为 `f101` / `f101s3`，`format` 为 `f101s3-partitioned-soc-v1`，固件号 101。
-  - F101S4：`chip.type` 为 `f101s4`，`format` 为 `f101s4-partitioned-soc-v1`，固件号 101。
-- 型号差异（本工具实现）：S3/S4 共用同一份 Bootloader，当前 SDK 的 101 包都只有 `bootloader` / `app` / `script` 三个镜像（原 res 位置改为保留区 `reserved`），完整 `flash run` 统一只写 app → script、只要求 `PARTITION`。旧版 S3 包的 `res` 分区与镜像仍可解析，但 Run 忽略 `res`；只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写 `res` 才要求 `PARTITION` + `MAINTENANCE`；CLI 没有写 `res` 的命令入口，也不会更新/补写旧版包的 `res`，`flash flash-res` 仍不支持。S4 没有 `res`，也**没有 FEL 路径**（Bootloader 必须预先安装），握手失败/能力不足直接报错；S3 可用 USB FEL 刷 Bootloader。S4 包内 `kv`/`littlefs`/`reserved` 等分区元数据原样保留，不会虚构 `res`。
+- 目标芯片（包内 `info.json` 的 `chip.type`，固件号来自 `partitions.json` 的 `firmware_type`）：
+  - F101S3：`chip.type` 为 `f101` / `f101s3`，NOR 16 MiB、PSRAM 16 MiB，固件号 101。
+  - F101S4：`chip.type` 为 `f101s4`，NOR 16 MiB、PSRAM 32 MiB，固件号 101。
+- 型号差异（本工具实现）：S3/S4 共用同一份 Bootloader，101 包只有 `bootloader` / `app` / `script` 三个镜像（原 res 位置在布局里改为保留区 `reserved`），完整 `flash run` 统一只写 app → script、只要求 `PARTITION`。`reserved` 不分配镜像，CLI 也没有写 `res` 的入口，`flash flash-res` 不支持。S4 **没有 FEL 路径**（Bootloader 必须预先安装），握手失败/能力不足直接报错；S3 可用 USB FEL 刷 Bootloader。`kv`/`littlefs`/`reserved` 等分区元数据原样保留，不会虚构 `res`。
 - 上位机实现：`crates/luatos-flash/src/f101/`（`mod.rs` 顶层、`workflow.rs` 编排、`uart.rs` 串口加载器、`fel.rs` USB FEL、`spinor.rs` SPI NOR、`controller.rs` 光耦控制器），CLI 入口在 `crates/luatos-cli/src/cmd_flash.rs`，包解析在 `crates/luatos-soc/src/f101.rs`。
 - 协议参考：SDK 的 `scripts/auto_flash/README.md` 与同目录 `flash_uart.py` / `auto_fel.py`；USB FEL 与 SPI helper 逐字节对齐 xfel v1.4.0（MIT，见 `crates/luatos-flash/src/f101/XFEL-LICENSE`）。
-- 验证状态：**本文内容来自实现、SDK `loader/main.c` 与协议文本核对；真机验收记录集中在 9.5，其余章节仍不能当作实机证据。** 设备事实：任何 `COMMIT` 成功后 `phase=COMMITTED`；该状态下除 `RESET` 外的命令都回 `BAD_SEQUENCE`（同一会话的 `HELLO` 仍会应答，但 `PARTINFO` 等不行），约 2 秒后自动启动应用。解除 `COMMITTED` 只有两类方式：`RESET` 命令，或真正的物理复位（断电重新上电、控制器 EN 脉冲、目标串口 RTS 脉冲）；**换新会话号再 `HELLO` 不清 `phase`**，不同会话号的帧会被设备忽略。因此本工具**每个分区写入后都重新打开串口、真正复位（目标串口 RTS / EN / 人工）并重新握手**——「一个 loader 会话连写多个分区（app/script）」在真机上必然失败。2026-11-30 已完成人工真机验证（S3 旧版含 `res` 包）：FEL Bootloader 读回一致，2 Mbps UART 的旧版包三个分区设备读回一致，软件复位与断电冷启动均捕获匹配 `source_id` 的启动标记和连续心跳；**该记录不代表对当前 SDK 三镜像 S3 包的真机回归**。当前没有外接光耦控制器，全自动路径（CH3 EN / CH4 FEL）仍未做无人值守实机验收；**F101S4 与 `--rts-reset` 已于 2026-12-01 在 COM38 完成真机验收**（见 9.5），仓库里的 `mock.rs`、内存 NOR、假加载器只覆盖协议编码与编排分支，**不是实机证据**。当前 SDK 应用改用 `F101_CSDK_BOOT`/`F101_CSDK_READY`，工具同时兼容两代标记（见 9.4），该兼容已在同一次真机验收中实测。
+- 验证状态：**本文内容来自实现、SDK `loader/main.c` 与协议文本核对；真机验收记录集中在 9.5，其余章节仍不能当作实机证据。** 设备事实：任何 `COMMIT` 成功后 `phase=COMMITTED`；该状态下除 `RESET` 外的命令都回 `BAD_SEQUENCE`（同一会话的 `HELLO` 仍会应答，但 `PARTINFO` 等不行），约 2 秒后自动启动应用。解除 `COMMITTED` 只有两类方式：`RESET` 命令，或真正的物理复位（断电重新上电、控制器 EN 脉冲、目标串口 RTS 脉冲）；**换新会话号再 `HELLO` 不清 `phase`**，不同会话号的帧会被设备忽略。因此本工具**每个分区写入后都重新打开串口、真正复位（目标串口 RTS / EN / 人工）并重新握手**——「一个 loader 会话连写多个分区（app/script）」在真机上必然失败。2026-11-30 已完成人工真机验证（S3 旧版含 `res` 包）：FEL Bootloader 读回一致，2 Mbps UART 的旧版包三个分区设备读回一致，软件复位与断电冷启动均捕获匹配 `source_id` 的启动标记和连续心跳；**该记录不代表对当前 SDK 三镜像 S3 包的真机回归**。当前没有外接光耦控制器，全自动路径（CH3 EN / CH4 FEL）仍未做无人值守实机验收；**F101S4 与 `--rts-reset` 已于 2026-12-01 在 COM38 完成真机验收**（见 9.5），仓库里的 `mock.rs`、内存 NOR、假加载器只覆盖协议编码与编排分支，**不是实机证据**。当前 SDK 应用改用 `F101_CSDK_BOOT`/`F101_CSDK_READY`，工具同时兼容两代标记与 `LuatOS@` 版本行（见 9.4）。**2026-12-02 在 COM37（CH343，RTS→RESET）用标准包 `LuatOS-SoC_V1001_F101S4_101.soc` 复测**：`flash run --rts-reset --baud 2000000` 写 app/script 并读回、每次 `COMMIT` 后重连复位、`source=` 与 `LuatOS@` 就绪证据均通过；不含 `F101_CSDK_READY` 的自定义脚本同样通过启动核对。
 
 ## 1. 101 分区 SOC 包
 
-`.soc` 是 ZIP 归档，根目录 `info.json` 描述全部固件与地址，没有 legacy 的 `rom` / `script` / `download` 字段：
+`.soc` 是 ZIP 归档，遵循 SDK 的统一打包格式：`info.json` 是各型号共用的标准元数据，F101 的 NOR 布局单独放在 `partitions.json`。归档里没有镜像清单，也不声明镜像字节数与 SHA-256。
+
+`info.json`（只列与刷机相关的字段）：
 
 ```json
 {
-  "format": "f101s3-partitioned-soc-v1",
+  "version": 1,
+  "chip": { "type": "f101s3", "ram": { "total": 16384, "sys": 1024, "lua": 512 } },
+  "rom": {
+    "file": "app.img",
+    "fs": {
+      "filesystem": { "offset": "e80000", "size": 1536, "type": "lfs" },
+      "script": { "offset": "3a0000", "size": 3584, "type": "luadb" },
+      "kv": { "offset": "e70000", "size": 64, "type": "fskv" }
+    },
+    "version-bsp": "V1001"
+  },
+  "script": { "file": "script.bin", "lua": "5.3", "bitw": 64, "use-luac": true, "use-debug": true },
+  "download": {
+    "bl_addr": "0", "app_addr": "20000", "script_addr": "3a0000",
+    "nvm_addr": "e70000", "fskv_addr": "e70000", "fs_addr": "e80000", "force_br": "115200"
+  },
+  "user": { "log_br": "115200", "type": "soc" }
+}
+```
+
+`partitions.json`（F101 的 NOR 布局；偏移与容量都是字节，hex 字符串或数字都接受）：
+
+```json
+{
   "firmware_type": 101,
-  "chip": { "type": "f101s3" },
-  "source_id": "f101-20260101-abcdef",
   "flash_size": "0x1000000",
   "erase_size": "0x1000",
-  "psram": { "base": "0x40000000", "size": "0x1000000" },
+  "psram_base": "0x40000000",
+  "psram_size": "0x1000000",
   "partitions": {
     "bootloader": { "offset": "0x000000", "size": "0x020000" },
     "app":        { "offset": "0x020000", "size": "0x380000" }
-  },
-  "images": [
-    {
-      "partition": "bootloader",
-      "file": "bootloader.bin",
-      "offset": "0x000000",
-      "size": "0x020000",
-      "bytes": 40960,
-      "sha256": "<64 位小写十六进制>"
-    }
-  ]
+  }
 }
 ```
-（S3/S4 包结构相同，只是 `format` / `chip.type` 不同；当前 SDK 两者都没有 `res` 分区与镜像。）
+
+归档里的角色镜像固定为 `bootloader.bin`、`rom.file`（`app.img`）与 `script.file`（`script.bin`）；S3/S4 只差 `chip.type` 与 `psram_size`。
 
 元数据规则（`luatos_soc::F101Package::load` 在打开任何硬件之前全部校验）：
 
-- `format` 与 `chip.type` 必须配套：`f101s3-partitioned-soc-v1` ↔ `f101`/`f101s3`，`f101s4-partitioned-soc-v1` ↔ `f101s4`；`chip.type` 归一化为 F101 族，`firmware_type` 必须是 `101`。格式/型号混搭（例如 S4 的 `chip.type` 配 S3 的 `format`）直接报错。
+- `chip.type` 必须属于 F101 族（`f101`/`f101s3`/`f101s4`）；`partitions.json` 的 `firmware_type` 必须是 `101`。`partitions.json` 缺失时直接报错，不会把包当 legacy SOC。
 - `flash_size` > 0 且不超过 32 位地址空间；`erase_size` 缺省 4096，也必须 > 0。
 - 每个分区 `offset + size` 不越界、不溢出、互不重叠；分区名不能为空或带首尾空白。
-- 镜像的 `offset` / `size` 必须与所属分区完全一致；`bytes` > 0 且 ≤ 分区容量；`sha256` 必须是 64 位十六进制；文件名只允许简单相对名（不含 `/`、`\`、`:`、`..`）。
-- 每个分区最多一个镜像，镜像文件必须真实存在于归档内，**读取时再核对一次 `bytes` 与 SHA-256**。
-- 完整刷机（`flash run`）要求 `source_id` 非空，并且 `bootloader` / `app` / `script` 三个角色镜像齐全；S3/S4 相同。旧版 S3 包里的 `res` 镜像可以存在，但不参与 Run。
+- 角色分区（`bootloader`/`app`/`script`）存在时，对应镜像文件必须真实存在于归档内，字节数 > 0 且不超过分区容量；文件名只允许简单相对名（不含 `/`、`\`、`:`、`..`）。分区不存在就没有该镜像，工具不会虚构。
+- 镜像字节数与 SHA-256 在加载时按归档内容现算，**写入前再按同一份记录复核**。
+- `source_id` 不在元数据里：从 `app.img` 的 `F101_CSDK_BOOT … source=<id>` 启动行提取。完整刷机（`flash run`）要求三镜像齐全且能提取到 `source_id`，否则在打开串口前报错。
+- 旧版把分区/镜像清单内嵌在 `info.json`（`format` = `f101s3-partitioned-soc-v1` / `f101s4-partitioned-soc-v1`）的包不再支持，解析时直接提示用新版 SDK 重新打包。
 
-101 固件包的实际几何（当前 SDK 的 S3/S4 共用同一套 `partition_layout.py`；16 MiB NOR，与 SDK 出厂包一致。工具本身不硬编码任何地址，全部取自 `info.json`；旧版 S3 包可能带 `res` 且 `littlefs`/`kv` 位置不同，同样以包内元数据为准）：
+101 固件包的实际几何（当前 SDK 的 S3/S4 共用同一套 `partition_layout.py`；16 MiB NOR，与 SDK 出厂包一致。工具本身不硬编码任何地址，全部取自 `partitions.json`）：
 
 | 分区 | 偏移 | 容量 | 职责 |
 | --- | --- | --- | --- |
@@ -62,7 +78,7 @@
 | `kv` | `0xE70000` | `0x010000` | FSKV 键值区 |
 | `littlefs` | `0xE80000` | `0x180000` | 用户文件系统 |
 
-包里 `kv`/`littlefs`/`reserved` 等分区元数据必须原样保留：工具按名字查 `script`/`kv`/`littlefs` 等分区，不会为任何型号推断一个不存在的 `res`，也不会把 `reserved` 当作可写资源区。旧版 S3 包的 `res` 镜像仍可解析，但完整 Run 不读、不写它；只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写 `res` 才要求维护能力，CLI 无入口、不会更新/补写旧包 `res`，`flash flash-res` 仍不支持。
+包里 `kv`/`littlefs`/`reserved` 等分区元数据必须原样保留：工具按名字查 `script`/`kv`/`littlefs` 等分区，不会为任何型号推断一个不存在的 `res`，也不会把 `reserved` 当作可写资源区。101 布局没有 `res` 镜像；协议层的分区 ID 6 只在库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式传镜像时才可用（要求维护能力），CLI 没有这个入口，`flash flash-res` 仍不支持。
 
 ## 2. 串口链路
 
@@ -158,7 +174,7 @@
 | 4 | `NORREAD` | 读 NOR | 不使用 |
 | 5 | `RAM_DEBUG` | RAM 调试命令 | 不使用 |
 | 6 | `DEVICE_CONTROL` | `INFO`/`RESET` | 有则优先用设备 RESET 重启，否则用目标串口 RTS、控制器 EN 或人工复位 |
-| 7 | `MAINTENANCE` | 维护写（bootloader/res） | 仅库 API 显式写 `res` 要求（旧版 S3 包，CLI 无入口）；完整 run 不要求，当前 SDK 的 S3/S4 包都没有 `res` |
+| 7 | `MAINTENANCE` | 维护写（bootloader/res） | 只有库 API 显式写 `res` 才要求（CLI 无入口）；完整 run 不要求，101 布局没有 `res` |
 | 16..31 | `DATA` 上限 | 单帧 `DATA` 载荷上限 | 未声明按 1024 兜底，最大 4096 |
 
 ### 2.7 速率
@@ -183,9 +199,9 @@
 | 3 | `littlefs` | 写 / 独立擦除 |
 | 4 | `bootloader` | **不写**（S3 只走 FEL；S4 由设备预装） |
 | 5 | `upgrade` | **不写**（只读） |
-| 6 | `res`（仅旧版 S3 包）/ `reserved`（当前 SDK 的 S3/S4） | 仅库 API 显式写 `res` 必须先 `MAINTAIN`（CLI 无入口）；`reserved` 是保留区，**不写** |
+| 6 | `reserved`（101 布局；协议名仍是 `res`） | `reserved` 是保留区，**不写**；库 API 显式传 `res` 镜像时才是单次维护写（CLI 无入口） |
 
-上表的 ID 是本工具按分区名映射的固定值（`app`=0 … `res`=6），写前一律用设备 `PARTINFO` 的 `offset`/`size` 核对几何并检查分区自身 flags。第 6 项在旧版 S3 包是 `res`（仅库 API 显式写需 `MAINTAIN`，CLI 无入口），当前 SDK 的 S3 与 S4 在同一位置都是保留区 `reserved`：完整 run 与 S4 都没有任何命令会写第 6 项，也不会把 `reserved` 当 `res` 用。
+上表的 ID 是本工具按分区名映射的固定值（`app`=0 … `res`=6），写前一律用设备 `PARTINFO` 的 `offset`/`size` 核对几何并检查分区自身 flags。第 6 项在 101 布局里是保留区 `reserved`：完整 run 与 CLI 都没有任何命令会写它，也不会把 `reserved` 当 `res` 用；只有库 API 显式传 `res` 镜像时才走单次维护写。
 
 `flags` 位：bit0 `WRITE`、bit1 `ERASE`、bit2 `APP_IMAGE`、bit3 `READ`、bit4 `MAINTENANCE`、bit5 `BOOT_IMAGE`。写前除能力位外，还要求分区自身具备对应 flag（库 API 显式写 `res` 要 bit4，其它要 bit0，独立擦除要 bit1），并且设备的 `offset`/`size` 必须与固件包完全一致，否则报「分区几何不一致」并停止。
 
@@ -217,7 +233,7 @@
 
 - `COMMIT` 不重发：擦写已经开始，重发只会打扰设备。
 - 只有 `COMMIT` 返回 `OK`，主机才把该分区记为 `readback_verified = true`；任何其它状态或超时都按失败处理，后续分区不再写入。
-- **`COMMIT OK` 之后设备停在 `COMMITTED`**（见 2.5）：同一会话里连 `PARTINFO` 都不可用，换会话号也不会被设备接受，而且约 2 秒后会自动启动。本工具因此把「写下一个分区」实现成完整重来：丢弃旧会话 → 重新打开串口 → 复位（目标串口 RTS 脉冲 / EN 脉冲 / 提示人工复位）→ `HELLO` → 复核能力位 → 重新切速（没有真正复位就写不了，只换会话号无效）。顺序不变（S3/S4 都是 `app → script`，旧版 S3 包的 `res` 不参与）；每次写入都在**新会话**里进行，报告里的 `hello` 是最后一次（即真正用于写入的）握手。
+- **`COMMIT OK` 之后设备停在 `COMMITTED`**（见 2.5）：同一会话里连 `PARTINFO` 都不可用，换会话号也不会被设备接受，而且约 2 秒后会自动启动。本工具因此把「写下一个分区」实现成完整重来：丢弃旧会话 → 重新打开串口 → 复位（目标串口 RTS 脉冲 / EN 脉冲 / 提示人工复位）→ `HELLO` → 复核能力位 → 重新切速（没有真正复位就写不了，只换会话号无效）。顺序不变（S3/S4 都是 `app → script`）；每次写入都在**新会话**里进行，报告里的 `hello` 是最后一次（即真正用于写入的）握手。
 - 用 `--rts-reset` 时，上面的「复位」就是在**本次连接刚打开的那个句柄**上做 RTS 脉冲（断言 `true` → 保持脉宽（默认 100 ms）→ 释放 `false`），随后在同一句柄上 `HELLO`；写下一个分区前的重连会**先关闭旧串口、重新打开**，再在新句柄上脉冲。脉冲前主机侧先本地切回 115200（设备复位后不会回到高速档）。RTS 脉冲只发一次，失败即中止，不重试（重试会把设备按在复位里）。
 - 镜像本身的字节数与 SHA-256 在主机侧已核对（包内镜像），自定义镜像则受分区容量与设备 `PARTINFO` 几何约束。
 
@@ -229,7 +245,7 @@
 
 - `STATUS` 应答固定 20 字节：`phase` / `received` / `last_status` / `installed_size` / `installed_payload_crc32`（各 u32）。`phase`：0 空闲、1 接收中、2 擦写中、3 已提交、4 失败。
 - `RESET` 需要能力位 bit6；应答只证明设备接受复位，之后主机侧切回 115200。**复位应答不是启动证据**。
-- `COMMITTED` 状态下 `RESET` 是唯一被接受的命令。`RESET` 失败（无应答/超时）**不再直接判失败**：设备本来就会在约 2 秒后自动启动，工具继续等待启动行（`F101_CSDK_BOOT`/`F101_BOOT`）与就绪标记（`F101_CSDK_READY`/`F101_UART_READY`），但报告里的复位来源写成 `automatic`（"COMMIT 后自动启动（RESET 未成功）"），绝不冒充 `device`。
+- `COMMITTED` 状态下 `RESET` 是唯一被接受的命令。`RESET` 失败（无应答/超时）**不再直接判失败**：设备本来就会在约 2 秒后自动启动，工具继续等待启动行（`F101_CSDK_BOOT`/`F101_BOOT`）与就绪证据（`F101_CSDK_READY`/`F101_UART_READY` 或 `LuatOS@` 版本行），但报告里的复位来源写成 `automatic`（"COMMIT 后自动启动（RESET 未成功）"），绝不冒充 `device`。
 
 ## 4. FEL 路径（只写 Bootloader，仅 F101S3）
 
@@ -272,7 +288,7 @@ FEL 只提供内存读写/执行，访问 NOR 必须下载 helper：
 | --- | --- | --- |
 | `bootloader` | **只走 USB FEL，仅 S3** | `flash bootloader`；`flash run` 在握手失败/缺能力时自动补。S4 由设备预装，工具不写 |
 | `app` / `script` | UART | `flash run`（S3/S4 都是 app→script）、`flash script` |
-| `res` | UART（单次维护写，仅库 API 显式请求；旧版 S3 包） | 库 API 显式写 res；CLI 无入口；完整 `flash run` 不写 |
+| `res` | UART（单次维护写，仅库 API 显式传镜像） | 库 API 显式写 res；CLI 无入口；完整 `flash run` 不写 |
 | `reserved` | 不写（S3/S4） | 保留区元数据，没有镜像 |
 | `kv` / `littlefs` | UART | `flash-fs`（littlefs 写入）、`clear-kv` / `clear-fs`（擦除） |
 | `upgrade` | 不写 | 只读 |
@@ -280,7 +296,7 @@ FEL 只提供内存读写/执行，访问 NOR 必须下载 helper：
 设计约束：
 
 - USB FEL 只提供「刷 Bootloader」一条上层入口，不允许任意地址写 NOR；S4 连这条入口都没有。
-- UART 层明确拒绝写 `bootloader` / `upgrade`；库 API 显式写 `res` 必须先申请维护授权（旧版 S3 包，CLI 无入口；完整 run 不写，当前 SDK 的 S3/S4 包都没有 `res`）。
+- UART 层明确拒绝写 `bootloader` / `upgrade`；库 API 显式写 `res` 必须先申请维护授权（CLI 无入口；完整 run 不写，101 布局没有 `res`）。
 - 有控制器时，FEL 完成后立即释放 CH4（FEL 触点会短路 NOR 片选），否则后续 UART/NOR 访问会失败。
 
 ## 6. 升级决策：按能力位，不猜版本
@@ -303,7 +319,7 @@ FEL 只提供内存读写/执行，访问 NOR 必须下载 helper：
 | 操作 | 必需能力 | 说明 |
 | --- | --- | --- |
 | `flash run`（S3/S4） | `PARTITION` | 只写 app/script 与启动验证 |
-| 库 API 显式写 `res`（旧版 S3 包；CLI 无入口） | `PARTITION` + `MAINTENANCE` | 单次维护写；`flash-res` 不支持 |
+| 库 API 显式写 `res`（CLI 无入口） | `PARTITION` + `MAINTENANCE` | 单次维护写；`flash-res` 不支持 |
 | `flash script` | `PARTITION` | 只写 script（S3/S4 相同） |
 | `flash-fs` / `clear-fs` / `clear-kv` | `PARTITION` | littlefs 写；kv/littlefs 擦除（S3/S4 相同） |
 | `flash bootloader` | 无（不握手） | 只走 USB FEL，仅 S3 |
@@ -318,14 +334,14 @@ FEL 只提供内存读写/执行，访问 NOR 必须下载 helper：
 
 `luatos-cli flash run --soc <101.soc> --port COM36`：
 
-1. 校验参数 → 加载并校验 `.soc` → 在内存里读完角色镜像（S3/S4 都是 bootloader/app/script；旧版 S3 包可能多一个 res，但 run 不读）并核对字节数与 SHA-256。**eGON 结构校验只作用于 S3 经 FEL 写入的 Bootloader**（见 4.2）；S4 的 bootloader 只按包元数据核对字节数与 SHA-256，既不写入、也不做 eGON 校验。
+1. 校验参数 → 加载并校验 `.soc` → 在内存里读完角色镜像（S3/S4 都是 bootloader/app/script）并核对字节数与 SHA-256。**eGON 结构校验只作用于 S3 经 FEL 写入的 Bootloader**（见 4.2）；S4 的 bootloader 只按包元数据核对字节数与 SHA-256，既不写入、也不做 eGON 校验。
 2. 打开 COM36（115200 8N1、DTR 低、RTS 释放），提示「无控制器：请保持 FEL 松开，手动 EN 复位或断电重新上电」。**先打开串口再 EN 复位**，复位后的 HELLO 不会漏。
 3. 人工复位后工具持续握手（120 秒窗口，每轮 `HELLO` 内部 15 秒重发）。这个窗口默认给足 2 分钟，就是为了人慢一点也不会被误判成「没有 Bootloader」而去擦写 FEL。
 4. 能力足够：切速（可选，先做主机侧预检）→ 每次写入前 `PARTINFO` 核对分区几何 → `BEGIN`/`DATA`/`COMMIT` 写 `app`。
 5. `app` 的 `COMMIT OK` 之后设备进入 `COMMITTED`：丢弃会话 → 重新打开串口 → 提示再次人工复位 → `HELLO` → 复核能力 → 重新切速 → 写 `script`。顺序固定为 app → script（S3/S4 相同），只是每个分区都在新会话里写。
 6. 能力不足或握手超时（**仅 S3**）：提示「按住 FEL 触点，再手动 EN 复位/重新上电」；检测到 `1F3A:EFE8` 后提示松开 FEL，静置约 800 毫秒后复查设备仍在，再走 FEL 只刷 `bootloader` 并整段读回。S4 在这一步直接报错（见 6）。
 7. FEL 完成后提示「再次手动 EN 复位/断电重新上电，回到 Bootloader UART」，**先重新打开串口再复位**，重新握手、确认能力、再写 app/script（每次 COMMIT 后同样重连）。
-8. 最后一个分区写完后不再重连：在最后一次会话上优先用设备 `RESET`（有 bit6），否则按「目标串口 RTS → 控制器 EN → 人工」退让；在同一条 UART 上等待启动行 `F101_CSDK_BOOT`/`F101_BOOT source=<source_id>` 与就绪标记 `F101_CSDK_READY`/`F101_UART_READY`，超时 35 秒。`RESET` 失败时继续等自动启动，来源记为 `automatic`。
+8. 最后一个分区写完后不再重连：在最后一次会话上优先用设备 `RESET`（有 bit6），否则按「目标串口 RTS → 控制器 EN → 人工」退让；在同一条 UART 上等待启动行 `F101_CSDK_BOOT`/`F101_BOOT source=<source_id>` 与就绪证据（`F101_CSDK_READY`/`F101_UART_READY`，或标准 `luat_main()` 的 `LuatOS@<型号>` 版本行），超时 35 秒。`RESET` 失败时继续等自动启动，来源记为 `automatic`。
 
 ### 7.2 RTS 复位（RTS→RESET 接线，无控制器）
 
@@ -403,15 +419,15 @@ FEL 只提供内存读写/执行，访问 NOR 必须下载 helper：
 | FEL Bootloader | 整段回读 SHA-256 与包内一致 | NOR 中 bootloader 与包内镜像一致 |
 | UART 分区写 | `COMMIT` 返回 `OK` | 设备完成整区擦除、编程与整区读回核对 |
 | UART 独立擦除 | 应答擦除字节数 = 分区容量 | 设备擦到分区末尾，首扇区读回全 `0xFF` |
-| 启动 | `F101_CSDK_BOOT source=<source_id>` + `F101_CSDK_READY`（当前应用），或 `F101_BOOT source=<source_id>` + `F101_UART_READY`（旧 S3 固件） | 本次写入的构建确实启动到应用就绪 |
+| 启动 | `F101_CSDK_BOOT source=<source_id>` + 就绪证据（`F101_CSDK_READY`，或 `luat_main()` 的 `LuatOS@<型号>` 版本行）；旧 S3 固件为 `F101_BOOT source=<source_id>` + `F101_UART_READY` | 本次写入的构建确实启动到 LuatOS 主流程 |
 
 ### 9.4 启动证据
 
-- 同时接受两代标记，`source=` 都必须与包内 `source_id` 完全一致：
-  - 当前 SDK 应用（`projects/luatos/main.c`）：`main` 开头输出 `F101_CSDK_BOOT board=<board> model=<model> source=<source_id>`，Lua 启动成功后输出 `F101_CSDK_READY`。
+- 同时接受两代标记，`source=` 都必须与 `app.img` 里提取的 `source_id` 完全一致：
+  - 当前 SDK 应用（`projects/luatos/main.c`）：`main` 开头输出 `F101_CSDK_BOOT board=<board> model=<model> source=<source_id>`；标准 `luat_main()` 随后打印 `I/main LuatOS@<型号> base … bsp …`，默认脚本打印 `F101_CSDK_READY`。
   - 旧 S3 固件：`F101_BOOT ... source=<source_id>`，应用就绪输出 `F101_UART_READY`。
-- 启动行与就绪标记都要各自出现；就绪标记必须是独立精确标记，`F101_CSDK_BOOT` 只是启动行，不能当成就绪。`starting at`、HELLO、COMMIT 或其它日志里的 `source=` 也不能顶替启动行。
-- `source=` 与包内 `source_id` 不一致立即报错，不会因为「加载器接受了镜像」或「标记里出现过任意 source」就放行。
+- 启动行与就绪证据都要各自出现；就绪证据可以是显式标记（前后边界完整的 `F101_CSDK_READY`/`F101_UART_READY`），也可以是 `luat_main()` 的 `LuatOS@` 版本行——用户烧了不含 CSDK 标记的自定义脚本时仍能核对启动。`F101_CSDK_BOOT` 只是启动行，不能当成就绪；`starting at`、HELLO、COMMIT 或其它日志里的 `source=` 也不能顶替启动行。
+- `source=` 与 `source_id` 不一致立即报错，不会因为「加载器接受了镜像」或「标记里出现过任意 source」就放行。
 - 等待前先清空控制台缓存，避免把上一轮启动的标记当成本次证据。
 - 复位顺序：设备 `RESET`（有能力位时优先）→ 目标串口 RTS 脉冲 → 控制器 CH3 EN 脉冲 → 人工复位。报告记录复位来源：`device`（设备 RESET）、`rts`（目标串口 RTS）、`controller`（CH3 EN 脉冲）、`manual`（人工复位）、`automatic`（`RESET` 失败/不可用，标记来自 `COMMIT` 后的自动启动）。
 - `RESET` 失败不直接判失败：设备在 `COMMIT` 后约 2 秒自动启动，工具继续等标记，但报告写 `automatic` 并明确提示「RESET 未成功」，不会虚称复位成功。RTS/控制器复位失败则不同：它们是真的把设备按了复位，失败就中止，不继续等标记。
@@ -444,7 +460,7 @@ FEL 只提供内存读写/执行，访问 NOR 必须下载 helper：
 
 - **F101S4 没有 FEL 路径**：不支持 `flash bootloader`、USB FEL 恢复，也不做 32 MiB PSRAM 初始化（S4 的 PSRAM 初始化在 SDK 的 `fel_psram.py` 里，本工具没有对应路径，也不做地址适配）。S4 必须由设备预先安装兼容 Bootloader，再通过 UART 写 app/script；握手失败或能力不足直接报错，不自动刷 Bootloader。
 - **不支持任意地址写/读**：`flash raw`、`flash dump` 对 F101 明确拒绝；FEL 也不提供任意地址写 NOR 的入口。
-- **不支持 `flash flash-res`**：`res` 只能通过库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写（旧版 S3 包，需要 `MAINTENANCE`）；CLI 没有写 `res` 的命令入口，也不会更新/补写旧包 `res`；完整 `flash run` 不写 `res`。
+- **不支持 `flash flash-res`**：`res` 只能通过库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式传镜像来写（需要 `MAINTENANCE`）；CLI 没有写 `res` 的命令入口；101 布局没有 `res` 镜像，完整 `flash run` 也不写它。
 - **不支持 `flash test`**：闭环测试路径未接入，刷完请用 `log view` 单独抓日志。
 - **不支持 FOTA**：`fota build` 对 F101 直接报错。
 - **不使用 `HASHFW`**：`F101CTL` 已停用，它既不是启动证据也不是失败原因。

@@ -1,6 +1,5 @@
 // info.json schema for SOC files.
 
-use crate::f101::F101Info;
 use crate::ChipFamily;
 use serde::{Deserialize, Serialize};
 
@@ -17,9 +16,6 @@ pub struct SocInfo {
     pub fs: Option<serde_json::Value>,
     /// FOTA info (EC718: full_addr, fota_len, etc.).
     pub fota: Option<serde_json::Value>,
-    /// F101 分区化 SOC 的扩展元数据；legacy SOC 为 None。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub f101: Option<F101Info>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,81 +382,19 @@ impl SocInfo {
     pub fn family(&self) -> ChipFamily {
         ChipFamily::from_chip_type(&self.chip.chip_type)
     }
-
-    /// F101 扩展元数据（legacy SOC 为 None）。
-    pub fn f101_meta(&self) -> Option<&F101Info> {
-        self.f101.as_ref()
-    }
-
-    /// 由 F101 分区化元数据构造兼容视图。
-    ///
-    /// F101 包没有 legacy 的 rom/script/download 字段，这里用 partitions/images 推导只读视图，
-    /// 让 `family()`、日志参数和元数据展示继续可用；烧录必须使用 [`crate::F101Package`]。
-    pub fn from_f101(f101: F101Info) -> anyhow::Result<Self> {
-        f101.validate_header()?;
-        let addr = |name: &str| f101.partition(name).map(|p| format!("0x{:X}", p.offset));
-        let image_file = |partition: &str| f101.image_file(partition).unwrap_or_default().to_string();
-        let rom_file = match f101.image_file("app") {
-            Some(file) => file.to_string(),
-            None => f101.images.first().map(|image| image.file.clone()).unwrap_or_default(),
-        };
-        let script_file = image_file("script");
-        let download = SocDownload {
-            bl_addr: addr("bootloader"),
-            script_addr: addr("script"),
-            res_addr: addr("res"),
-            force_br: None,
-            cp_addr: None,
-            ap_addr: None,
-            app1_addr: None,
-            script1_addr: None,
-            core_addr: None,
-            app_addr: addr("app"),
-            ota_addr: addr("upgrade"),
-            run_addr: None,
-            user_addr: None,
-            fs_addr: addr("littlefs"),
-            fskv_addr: addr("kv"),
-            nvm_addr: None,
-            partition_addr: None,
-            extra_param: None,
-        };
-        Ok(Self {
-            version: None,
-            chip: SocChip {
-                chip_type: f101.chip.chip_type.clone(),
-                ram: None,
-            },
-            rom: SocRom {
-                file: rom_file,
-                fs: None,
-                version_bsp: None,
-            },
-            script: SocScript {
-                file: script_file,
-                lua: None,
-                bitw: None,
-                use_luac: None,
-                use_debug: None,
-            },
-            download,
-            user: None,
-            fs: None,
-            fota: None,
-            f101: Some(f101),
-        })
-    }
 }
 
-/// 解析 info.json 内容：F101 分区化包按 F101 方案校验并转换为兼容视图，其余保持 legacy 严格校验。
+/// 解析 info.json 内容：按统一的标准元数据结构严格校验（rom/script/download 缺一即报错）。
 ///
-/// legacy SOC 仍必须提供 rom/script/download，缺一即报错，不会因 F101 支持而放宽。
+/// F101 的 NOR 布局在 `partitions.json` 里，由 [`crate::F101Package`] 单独加载；旧版把分区与
+/// 镜像清单内嵌在 info.json 的包已不再支持，这里给出可操作的提示而不是笼统的 serde 错误。
 pub fn parse_soc_info(bytes: &[u8]) -> anyhow::Result<SocInfo> {
     use anyhow::Context;
     let value: serde_json::Value = serde_json::from_slice(bytes).context("Parse info.json")?;
-    if crate::f101::is_f101_info(&value) {
-        let f101: F101Info = serde_json::from_value(value).context("Parse F101 info.json")?;
-        return SocInfo::from_f101(f101);
+    if let Some(format) = value.get("format").and_then(|format| format.as_str()) {
+        if format.starts_with("f101") && format.ends_with("-partitioned-soc-v1") {
+            anyhow::bail!("旧版 F101 分区化 info.json（format={format}）不再支持：当前 SDK 把分区表放在 partitions.json、info.json 使用标准字段，请用新版 SDK 重新打包 .soc");
+        }
     }
     serde_json::from_value(value).context("Parse info.json")
 }
@@ -541,6 +475,22 @@ mod tests {
         assert_eq!(info.chip.chip_type, "bk72xx");
         assert_eq!(info.flash_baud_rate(), 2_000_000);
         assert_eq!(info.log_baud_rate(), 921_600);
+    }
+
+    /// 旧版把分区/镜像清单内嵌在 info.json 的 F101 包不再支持，提示必须可操作。
+    #[test]
+    fn legacy_f101_manifest_is_rejected_with_hint() {
+        let json = br#"{
+            "format": "f101s3-partitioned-soc-v1",
+            "firmware_type": 101,
+            "chip": {"type": "f101s3"},
+            "flash_size": "0x1000000",
+            "partitions": {"app": {"offset": "0x20000", "size": "0x380000"}},
+            "images": []
+        }"#;
+        let err = format!("{:#}", parse_soc_info(json).expect_err("旧版 F101 清单应当被拒绝"));
+        assert!(err.contains("partitions.json"), "{err}");
+        assert!(err.contains("重新打包"), "{err}");
     }
 
     #[test]

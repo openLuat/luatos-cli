@@ -276,7 +276,7 @@ pub(crate) fn f101_emit_report(format: &OutputFormat, command: &str, result: &st
                     ResetSource::Automatic => "COMMIT 后自动启动（RESET 未成功）",
                 };
                 println!(
-                    "  启动:     source={} + 就绪={}（F101_CSDK_BOOT/READY 或旧 F101_BOOT/UART_READY；复位来源 {reset}）",
+                    "  启动:     source={} + 就绪={}（F101_CSDK_READY/F101_UART_READY 或 LuatOS@ 版本行；复位来源 {reset}）",
                     boot.boot_source, boot.ready
                 );
             }
@@ -1761,14 +1761,9 @@ mod tests {
         }
     }
 
-    /// 构造 F101 分区化 .soc：`with_images` 为假时只写 info.json（用于纯参数校验测试）。
+    /// 构造 F101 标准 .soc（info.json + partitions.json + 角色镜像）：
+    /// `with_images` 为假时只写 info.json（用于纯参数校验测试）。
     fn write_f101_soc(dir: &std::path::Path, with_images: bool) -> std::path::PathBuf {
-        use sha2::{Digest, Sha256};
-
-        fn sha256_hex(data: &[u8]) -> String {
-            format!("{:x}", Sha256::digest(data))
-        }
-
         let source = dir.join("f101-source");
         std::fs::create_dir_all(&source).unwrap();
         let base_script = luatos_luadb::pack_luadb(&[
@@ -1790,49 +1785,50 @@ mod tests {
             },
         ])
         .unwrap();
-        let files: [(&str, &str, (u32, u32), Vec<u8>); 4] = [
-            ("bootloader", "bootloader.bin", (0x000000, 0x010000), vec![0x11u8; 4096]),
-            ("app", "app.img", (0x010000, 0x20000), vec![0x22u8; 8192]),
-            ("script", "script.bin", (0x030000, 0x10000), base_script),
-            ("res", "default-regular.ttf", (0x040000, 0x10000), vec![0x33u8; 1024]),
+        // app 镜像里带启动行：source 从镜像里提取，不再写在 info.json 里。
+        let mut app = b"FARD\x02\x00\x00\x00app-image-for-f101-cli-test".to_vec();
+        app.extend_from_slice(b"\0F101_CSDK_BOOT board=air8607 model=F101S3 source=f101-cli-test\n\0");
+        let files: [(&str, &str, Vec<u8>); 3] = [
+            ("bootloader", "bootloader.bin", vec![0x11u8; 4096]),
+            ("app", "app.img", app),
+            ("script", "script.bin", base_script),
         ];
-        let partitions: serde_json::Map<String, serde_json::Value> = [
-            ("bootloader", (0x000000u32, 0x010000u32)),
+        let parts: [(&str, (u32, u32)); 5] = [
+            ("bootloader", (0x000000, 0x010000)),
             ("app", (0x010000, 0x20000)),
             ("script", (0x030000, 0x10000)),
-            ("res", (0x040000, 0x10000)),
             ("kv", (0x050000, 0x10000)),
             ("littlefs", (0x060000, 0x10000)),
-        ]
-        .into_iter()
-        .map(|(name, (offset, size))| (name.to_string(), serde_json::json!({"offset": offset, "size": size})))
-        .collect();
-        let images: Vec<serde_json::Value> = files
+        ];
+        let partitions: serde_json::Map<String, serde_json::Value> = parts
             .iter()
-            .map(|(partition, file, (offset, size), data)| {
-                serde_json::json!({
-                    "partition": partition,
-                    "file": file,
-                    "offset": offset,
-                    "size": size,
-                    "bytes": data.len(),
-                    "sha256": sha256_hex(data),
-                })
-            })
+            .map(|(name, (offset, size))| (name.to_string(), serde_json::json!({"offset": format!("0x{offset:X}"), "size": format!("0x{size:X}")})))
             .collect();
         let info = serde_json::json!({
-            "format": "f101s3-partitioned-soc-v1",
-            "firmware_type": 101,
+            "version": 1,
             "chip": {"type": "f101s3"},
-            "source_id": "f101-cli-test",
-            "flash_size": 0x100000u32,
-            "erase_size": 4096u32,
+            "rom": {
+                "file": "app.img",
+                "fs": {
+                    "filesystem": {"offset": "60000", "size": 64, "type": "lfs"},
+                    "script": {"offset": "30000", "size": 64, "type": "luadb"},
+                    "kv": {"offset": "50000", "size": 64, "type": "fskv"}
+                }
+            },
+            "script": {"file": "script.bin", "lua": "5.3", "bitw": 64, "use-luac": true, "use-debug": true},
+            "download": {"bl_addr": "0", "app_addr": "10000", "script_addr": "30000", "fs_addr": "60000", "fskv_addr": "50000", "force_br": "115200"},
+            "user": {"log_br": "115200", "type": "soc"}
+        });
+        let layout = serde_json::json!({
+            "firmware_type": 101,
+            "flash_size": "0x100000",
+            "erase_size": "0x1000",
             "partitions": partitions,
-            "images": images,
         });
         std::fs::write(source.join("info.json"), info.to_string()).unwrap();
+        std::fs::write(source.join("partitions.json"), layout.to_string()).unwrap();
         if with_images {
-            for (_, file, _, data) in &files {
+            for (_, file, data) in &files {
                 std::fs::write(source.join(file), data).unwrap();
             }
         }
@@ -2116,7 +2112,7 @@ mod tests {
         assert!(error.contains("F101 暂不支持"), "{error}");
     }
 
-    /// `soc info` 对 F101 走分区化展示（文本）并保留 JSON 结构。
+    /// `soc info` 对 F101 走固件包展示（文本）并输出同一份包视图的 JSON。
     #[test]
     fn soc_info_handles_f101_without_legacy_fields() {
         let dir = tempfile::tempdir().unwrap();
@@ -2124,13 +2120,12 @@ mod tests {
         let soc = soc.to_str().unwrap();
         crate::cmd_soc::cmd_soc_info(soc, &OutputFormat::Text).expect("F101 soc info 文本输出");
         crate::cmd_soc::cmd_soc_info(soc, &OutputFormat::Json).expect("F101 soc info JSON 输出");
-        let info = luatos_soc::read_soc_info(soc).unwrap();
-        let f101 = info.f101_meta().expect("F101 元数据");
-        assert_eq!(f101.format, "f101s3-partitioned-soc-v1");
-        assert_eq!(f101.firmware_type, 101);
-        assert_eq!(f101.source_id.as_deref(), Some("f101-cli-test"));
-        assert_eq!(f101.partitions.len(), 6);
-        assert_eq!(f101.images.len(), 4);
+        let package = F101Package::load_from_soc(soc).unwrap();
+        assert_eq!(package.chip_type(), "f101s3");
+        assert_eq!(package.firmware_type(), 101);
+        assert_eq!(package.source_id(), Some("f101-cli-test"), "source 必须从 app.img 的启动行提取");
+        assert_eq!(package.partitions().len(), 5);
+        assert_eq!(package.images().len(), 3);
     }
 
     /// 真实 SDK F101 包的只读回归（不存在则跳过）：当前三镜像 S3 包可直接 Run，全程内存，不访问硬件。

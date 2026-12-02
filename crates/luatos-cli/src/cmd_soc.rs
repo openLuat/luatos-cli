@@ -4,14 +4,15 @@ use crate::{event, OutputFormat};
 
 pub fn cmd_soc_info(path: &str, format: &OutputFormat) -> anyhow::Result<()> {
     let info = luatos_soc::read_soc_info(path)?;
-    if let Some(f101) = info.f101_meta() {
+    // F101 的 NOR 布局在 partitions.json 里，镜像字节数/SHA-256 要读归档现算，单独走固件包视图。
+    if info.family() == luatos_soc::ChipFamily::F101 {
+        let package = luatos_soc::F101Package::load_from_soc(path).context("加载 F101 固件包失败")?;
         return match format {
-            // F101 没有 legacy 的 ROM/地址字段，只展示分区化元数据；JSON 结构保持不变。
             OutputFormat::Text => {
-                print_f101_info(path, f101);
+                print_f101_info(path, &package);
                 Ok(())
             }
-            OutputFormat::Json | OutputFormat::Jsonl => event::emit_result(format, "soc.info", "ok", &info),
+            OutputFormat::Json | OutputFormat::Jsonl => event::emit_result(format, "soc.info", "ok", &package),
         };
     }
     match format {
@@ -66,34 +67,34 @@ pub fn cmd_soc_info(path: &str, format: &OutputFormat) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// F101 分区化 SOC 的文本展示：format / 固件类型 / source_id / flash 容量与分区、镜像表。
+/// F101 固件包的文本展示：型号 / 固件号 / source_id / flash 容量与分区、镜像表。
 ///
-/// F101 没有 legacy 的 `rom`/`script`/`download` 字段，因此不打印那些空地址。
-fn print_f101_info(path: &str, f101: &luatos_soc::F101Info) {
+/// 布局来自 `partitions.json`，镜像字节数与 SHA-256 由加载时按归档内容现算。
+fn print_f101_info(path: &str, package: &luatos_soc::F101Package) {
     println!("SOC File: {path}");
-    println!("  Chip:        {}", f101.chip.chip_type);
-    println!("  Format:      {}", f101.format);
-    let model = if f101.is_s4() { "F101S4" } else { "F101S3" };
-    println!("  Firmware:    {}（{model} 101 固件包）", f101.firmware_type);
-    match f101.source_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-        Some(source) => println!("  Source ID:   {source}"),
-        None => println!("  Source ID:   <缺失：无法核对启动标记 source=>"),
+    println!("  Chip:        {}", package.chip_type());
+    let model = if package.is_s4() { "F101S4" } else { "F101S3" };
+    println!("  Firmware:    {}（{model} 101 固件包）", package.firmware_type());
+    println!("  Layout:      {}", luatos_soc::F101_PARTITIONS_FILE);
+    match package.source_id() {
+        Some(source) => println!("  Source ID:   {source}（取自 app.img 启动行）"),
+        None => println!("  Source ID:   <缺失：app.img 没有 F101_CSDK_BOOT 启动行，无法核对 source=>"),
+    }
+    if let Some(psram) = package.psram() {
+        println!("  PSRAM:       0x{:08X}  {} MiB", psram.base, psram.size / (1024 * 1024));
     }
     println!(
         "  Flash:       {} 字节（{} MiB），擦除块 {} 字节",
-        f101.flash_size,
-        f101.flash_size / (1024 * 1024),
-        f101.erase_size()
+        package.flash_size(),
+        package.flash_size() / (1024 * 1024),
+        package.erase_size()
     );
-    // 按偏移排序，和实际 flash 布局一致（info.json 里是对象，遍历顺序按名字）。
-    let mut partitions: Vec<(&String, &luatos_soc::F101PartitionSpec)> = f101.partitions.iter().collect();
-    partitions.sort_by_key(|(_, spec)| spec.offset);
-    println!("  Partitions ({}):", partitions.len());
-    for (name, partition) in partitions {
-        let image = f101.images.iter().find(|image| &image.partition == name);
-        match image {
+    println!("  Partitions ({}):", package.partitions().len());
+    for partition in package.partitions() {
+        match package.image(&partition.name) {
             Some(image) => println!(
-                "    {name:<12} 0x{:08X}  {:>9} 字节（{:>5} KiB）  {}（{} 字节）",
+                "    {:<12} 0x{:08X}  {:>9} 字节（{:>5} KiB）  {}（{} 字节）",
+                partition.name,
                 partition.offset,
                 partition.size,
                 partition.size / 1024,
@@ -101,15 +102,16 @@ fn print_f101_info(path: &str, f101: &luatos_soc::F101Info) {
                 image.bytes
             ),
             None => println!(
-                "    {name:<12} 0x{:08X}  {:>9} 字节（{:>5} KiB）  <无镜像>",
+                "    {:<12} 0x{:08X}  {:>9} 字节（{:>5} KiB）  <无镜像>",
+                partition.name,
                 partition.offset,
                 partition.size,
                 partition.size / 1024
             ),
         }
     }
-    println!("  Images ({}):", f101.images.len());
-    for image in &f101.images {
+    println!("  Images ({}):", package.images().len());
+    for image in package.images() {
         println!("    {} 分区={} {} 字节", image.file, image.partition, image.bytes);
         println!("      sha256={}", image.sha256);
     }

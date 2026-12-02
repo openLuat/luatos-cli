@@ -48,7 +48,7 @@ pub const BOOTLOADER_PARTITION: &str = "bootloader";
 pub const DEFAULT_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 /// 完整 run（F101S3/S4 一致）只需要分区读写：run 只写 app/script。
 ///
-/// res 维护写只在显式 `WritePartition { partition: "res" }` 时要求，run 不再写 res。
+/// 101 布局没有 res 镜像，`reserved` 也不对外开放，因此不存在额外能力要求。
 pub const RUN_REQUIRED_CAPABILITIES: u32 = uart::CAP_PARTITION;
 /// 写入与校验的进度分块（同时也是取消检查粒度）。
 const IO_CHUNK: usize = 4096;
@@ -389,13 +389,36 @@ mod tests {
         egon_image(8192)
     }
 
-    /// 用给定元数据与文件构造最小 ZIP F101 包。
-    fn package_from(metadata: &serde_json::Value, files: &[(&str, &[u8])]) -> (tempfile::NamedTempFile, F101Package) {
+    /// 标准 info.json：只有角色字段，镜像内容由归档里的文件决定。
+    fn standard_info() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "chip": {"type": "f101s3"},
+            "rom": {"file": "app.img"},
+            "script": {"file": "script.bin", "lua": "5.3", "bitw": 64},
+            "download": {"bl_addr": "0", "app_addr": "10000"},
+            "user": {"log_br": "115200", "type": "soc"},
+        })
+    }
+
+    /// 用给定分区表与镜像文件构造最小 ZIP F101 包（info.json + partitions.json + 镜像）。
+    fn package_from(partitions: serde_json::Value, files: &[(&str, &[u8])]) -> (tempfile::NamedTempFile, F101Package) {
+        let layout = serde_json::json!({
+            "firmware_type": 101,
+            "flash_size": format!("0x{FLASH_SIZE:X}"),
+            "erase_size": "0x1000",
+            "partitions": partitions,
+        });
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut writer = zip::ZipWriter::new(file.reopen().unwrap());
         let options = zip::write::SimpleFileOptions::default();
-        writer.start_file("info.json", options).unwrap();
-        writer.write_all(&serde_json::to_vec(metadata).unwrap()).unwrap();
+        for (name, data) in [
+            ("info.json", serde_json::to_vec(&standard_info()).unwrap()),
+            (luatos_soc::F101_PARTITIONS_FILE, serde_json::to_vec(&layout).unwrap()),
+        ] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(&data).unwrap();
+        }
         for (name, data) in files {
             writer.start_file(*name, options).unwrap();
             writer.write_all(data).unwrap();
@@ -406,39 +429,14 @@ mod tests {
         (file, package)
     }
 
-    /// 合法的 bootloader + app 双分区包（元数据与实际镜像哈希一致）。
+    /// 合法的 bootloader + app 双分区包（字节数与 SHA-256 由加载时按归档内容现算）。
     fn test_package(bootloader: &[u8]) -> (tempfile::NamedTempFile, F101Package) {
         let app = b"app-image-placeholder".to_vec();
-        let metadata = serde_json::json!({
-            "format": "f101s3-partitioned-soc-v1",
-            "firmware_type": 101,
-            "chip": {"type": "f101s3"},
-            "flash_size": FLASH_SIZE,
-            "erase_size": 4096,
-            "partitions": {
-                "bootloader": {"offset": BOOTLOADER_OFFSET, "size": BOOTLOADER_SIZE},
-                "app": {"offset": APP_OFFSET, "size": APP_SIZE},
-            },
-            "images": [
-                {
-                    "partition": "bootloader",
-                    "file": "bootloader.bin",
-                    "offset": BOOTLOADER_OFFSET,
-                    "size": BOOTLOADER_SIZE,
-                    "bytes": bootloader.len(),
-                    "sha256": format!("{:x}", Sha256::digest(bootloader)),
-                },
-                {
-                    "partition": "app",
-                    "file": "app.img",
-                    "offset": APP_OFFSET,
-                    "size": APP_SIZE,
-                    "bytes": app.len(),
-                    "sha256": format!("{:x}", Sha256::digest(&app)),
-                },
-            ],
+        let partitions = serde_json::json!({
+            "bootloader": {"offset": BOOTLOADER_OFFSET, "size": BOOTLOADER_SIZE},
+            "app": {"offset": APP_OFFSET, "size": APP_SIZE},
         });
-        package_from(&metadata, &[("bootloader.bin", bootloader), ("app.img", app.as_slice())])
+        package_from(partitions, &[("bootloader.bin", bootloader), ("app.img", app.as_slice())])
     }
 
     /// 内存 NOR：记录擦除区间，写入后读回原样返回（可注入损坏）。
@@ -622,23 +620,11 @@ mod tests {
     #[test]
     fn plan_rejects_missing_bootloader_image() {
         let image = bootloader_image();
-        // 元数据只有 app 分区：bootloader 分区与镜像都不存在。
-        let metadata = serde_json::json!({
-            "format": "f101s3-partitioned-soc-v1",
-            "firmware_type": 101,
-            "chip": {"type": "f101s3"},
-            "flash_size": FLASH_SIZE,
-            "partitions": {"app": {"offset": 0, "size": BOOTLOADER_SIZE}},
-            "images": [{
-                "partition": "app",
-                "file": "app.img",
-                "offset": 0,
-                "size": BOOTLOADER_SIZE,
-                "bytes": image.len(),
-                "sha256": format!("{:x}", Sha256::digest(&image)),
-            }],
+        // 分区表只有 app：bootloader 分区与镜像都不存在。
+        let partitions = serde_json::json!({
+            "app": {"offset": BOOTLOADER_OFFSET, "size": BOOTLOADER_SIZE},
         });
-        let (_file, package) = package_from(&metadata, &[("app.img", &image)]);
+        let (_file, package) = package_from(partitions, &[("app.img", &image)]);
         let err = format!("{:#}", BootloaderPlan::build(&package, &image).unwrap_err());
         assert!(err.contains("bootloader"), "{err}");
     }

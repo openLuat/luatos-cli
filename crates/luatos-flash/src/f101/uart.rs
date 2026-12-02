@@ -113,7 +113,7 @@ pub const PARTITION_LITTLEFS: u32 = 3;
 pub const PARTITION_BOOTLOADER: u32 = 4;
 /// 分区 ID：upgrade（只读，本工具不通过 UART 写入）。
 pub const PARTITION_UPGRADE: u32 = 5;
-/// 分区 ID：res（只能经 MAINTAIN 单次维护写）。
+/// 分区 ID：res（协议层的单次维护写；101 布局已把该区间改为保留区 `reserved`，CLI 不再写）。
 pub const PARTITION_RES: u32 = 6;
 
 /// PARTINFO flags bit0：允许普通 BEGIN/COMMIT 写入。
@@ -148,6 +148,14 @@ pub const READY_MARKER: &[u8] = b"F101_UART_READY";
 pub const CSDK_BOOT_MARKER: &[u8] = b"F101_CSDK_BOOT";
 /// 应用就绪标记（当前 SDK 应用）。
 pub const CSDK_READY_MARKER: &[u8] = b"F101_CSDK_READY";
+/// LuatOS 主流程版本行（`I/main LuatOS@F101S4 base 26.04 bsp V1001 64bit`）。
+///
+/// 标准 `luat_main()` 启动时先打印这一行，再挂载文件系统、运行 `/main.lua`。用户烧了自定义
+/// 脚本（不含 `F101_CSDK_READY`）时，这一行是「新固件确实跑起来了」的唯一通用证据。
+pub const MAIN_BANNER: &[u8] = b"LuatOS@";
+
+/// 就绪证据的文本说明（错误信息与报告共用同一份措辞）。
+pub const READY_EVIDENCE: &str = "F101_CSDK_READY/F101_UART_READY 或 LuatOS@ 版本行";
 
 /// 两代启动标记：当前 SDK 的 `F101_CSDK_BOOT` 与旧 S3 固件的 `F101_BOOT`。
 ///
@@ -1067,12 +1075,12 @@ impl<L: UartLink> UartLoader<L> {
         self.wait_for_boot(expected_source, timeout, cancel)
     }
 
-    /// 等待启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<expected_source>` 与就绪标记
-    /// `F101_UART_READY`/`F101_CSDK_READY`（两代标记都接受，就绪标记不能由启动行顶替）。
+    /// 等待启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<expected_source>` 与就绪证据：
+    /// 显式标记 `F101_UART_READY`/`F101_CSDK_READY`，或 LuatOS 主流程版本行 `LuatOS@<型号>`。
     ///
     /// 先把主机侧速率切回 115200（设备提交/复位后就在这个速率上输出日志），
     /// 再在同一条 UART 上收集文本；`source=` 与期望构建不一致时立即报错，
-    /// 不把「加载器接受跳转」当成「应用已经运行」。就绪标记必须出现在启动行之后。
+    /// 不把「加载器接受跳转」当成「应用已经运行」。就绪证据必须出现在启动行之后。
     pub fn wait_for_boot(&mut self, expected_source: &str, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
         self.restore_default_baud()?;
         let deadline = Instant::now() + timeout;
@@ -1101,8 +1109,8 @@ impl<L: UartLink> UartLoader<L> {
             check_cancel(cancel)?;
             if Instant::now() >= deadline {
                 let captured = match (&boot, ready_at) {
-                    (Some((source, _)), _) => format!("已捕获启动行 source={source}（F101_BOOT/F101_CSDK_BOOT），缺少就绪标记 F101_UART_READY/F101_CSDK_READY"),
-                    (None, Some(_)) => "已捕获就绪标记（F101_UART_READY/F101_CSDK_READY），缺少带 source= 的启动行".to_string(),
+                    (Some((source, _)), _) => format!("已捕获启动行 source={source}（F101_CSDK_BOOT/F101_BOOT），缺少就绪证据（{READY_EVIDENCE}）"),
+                    (None, Some(_)) => format!("已捕获就绪证据（{READY_EVIDENCE}），缺少带 source= 的启动行"),
                     (None, None) => "未捕获任何启动标记".to_string(),
                 };
                 bail!("等待 F101 应用启动标记超时（{} 秒）：{captured}", timeout.as_secs_f32());
@@ -1327,26 +1335,39 @@ fn is_marker_boundary(byte: u8) -> bool {
     !byte.is_ascii_alphanumeric() && byte != b'_'
 }
 
-/// 最早一处边界完整的就绪标记：前后都不能是 ASCII 字母/数字/下划线，
-/// 避免 `F101_CSDK_READY_FAIL`、`MY_F101_CSDK_READY` 这类形似 token 被当成 ready。
+/// 最早一处就绪证据的偏移：显式就绪标记（`F101_CSDK_READY`/`F101_UART_READY`）或 LuatOS
+/// 主流程版本行（`LuatOS@<型号> …`）。
+///
+/// 显式标记前后都不能是 ASCII 字母/数字/下划线，避免 `F101_CSDK_READY_FAIL`、
+/// `MY_F101_CSDK_READY` 这类形似 token 被当成 ready。版本行的 `@` 后面紧跟型号
+/// （`LuatOS@F101S4`），因此只检查前缀边界。
 fn find_ready(text: &[u8]) -> Option<usize> {
-    READY_MARKERS
-        .iter()
-        .filter_map(|marker| {
-            let mut from = 0;
-            while let Some(offset) = find(&text[from..], marker) {
-                let position = from + offset;
-                let after = position + marker.len();
-                let before_ok = position == 0 || is_marker_boundary(text[position - 1]);
-                let after_ok = after == text.len() || is_marker_boundary(text[after]);
-                if before_ok && after_ok {
-                    return Some(position);
-                }
-                from = position + 1;
+    let explicit = READY_MARKERS.iter().filter_map(|marker| {
+        let mut from = 0;
+        while let Some(offset) = find(&text[from..], marker) {
+            let position = from + offset;
+            let after = position + marker.len();
+            let before_ok = position == 0 || is_marker_boundary(text[position - 1]);
+            let after_ok = after == text.len() || is_marker_boundary(text[after]);
+            if before_ok && after_ok {
+                return Some(position);
             }
-            None
-        })
-        .min()
+            from = position + 1;
+        }
+        None
+    });
+    let banner = std::iter::once(MAIN_BANNER).filter_map(|marker| {
+        let mut from = 0;
+        while let Some(offset) = find(&text[from..], marker) {
+            let position = from + offset;
+            if position == 0 || is_marker_boundary(text[position - 1]) {
+                return Some(position);
+            }
+            from = position + 1;
+        }
+        None
+    });
+    explicit.chain(banner).min()
 }
 
 /// 分区名到协议分区 ID。
@@ -1531,11 +1552,6 @@ mod tests {
         }
     }
 
-    fn partition_bounds(name: &str) -> (u32, u32) {
-        let (_, offset, size, _) = TEST_PARTITIONS.iter().find(|(partition, ..)| *partition == name).expect("测试分区存在");
-        (*offset, *size)
-    }
-
     /// 高压缩率数据（应用头 + 大量重复字节的近似）。
     fn compressible(len: usize) -> Vec<u8> {
         (0..len).map(|index| b"F101-app-image-"[index % 15]).collect()
@@ -1552,11 +1568,19 @@ mod tests {
             .collect()
     }
 
-    fn sha256_hex(data: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(data))
+    /// 标准 info.json：只有角色字段，镜像字节数与 SHA-256 由加载时按归档内容现算。
+    fn standard_info() -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "chip": {"type": "f101s3"},
+            "rom": {"file": "app.img"},
+            "script": {"file": "script.bin", "lua": "5.3", "bitw": 64},
+            "download": {"bl_addr": "0", "app_addr": "20000", "script_addr": "3A0000"},
+            "user": {"log_br": "115200", "type": "soc"},
+        })
     }
 
-    /// 最小 ZIP .soc：info.json + 四个角色镜像。
+    /// 最小 ZIP .soc：标准 info.json + partitions.json + 三个角色镜像。
     struct Fixture {
         _file: tempfile::NamedTempFile,
         package: F101Package,
@@ -1571,53 +1595,29 @@ mod tests {
             let script = b"script-image-for-f101-uart-test".to_vec();
             let res = b"res-font-image".to_vec();
             let bootloader = b"bootloader-image".to_vec();
-            let mut partitions = serde_json::Map::new();
-            for (name, offset, size, _) in TEST_PARTITIONS {
-                partitions.insert(name.to_string(), serde_json::json!({"offset": offset, "size": size}));
-            }
-            let images: Vec<serde_json::Value> = [
-                ("bootloader", "bootloader.bin", bootloader.as_slice()),
-                ("app", "app.img", app.as_slice()),
-                ("script", "script.bin", script.as_slice()),
-                ("res", "default-regular.ttf", res.as_slice()),
-            ]
-            .iter()
-            .map(|(partition, file, data)| {
-                let (offset, size) = partition_bounds(partition);
-                serde_json::json!({
-                    "partition": partition,
-                    "file": file,
-                    "offset": offset,
-                    "size": size,
-                    "bytes": data.len(),
-                    "sha256": sha256_hex(data),
-                })
-            })
-            .collect();
-            let metadata = serde_json::json!({
-                "format": "f101s3-partitioned-soc-v1",
+            let partitions: serde_json::Map<String, serde_json::Value> = TEST_PARTITIONS
+                .iter()
+                .map(|(name, offset, size, _)| (name.to_string(), serde_json::json!({"offset": format!("0x{offset:X}"), "size": format!("0x{size:X}")})))
+                .collect();
+            let layout = serde_json::json!({
                 "firmware_type": 101,
-                "chip": {"type": "f101s3"},
-                "source_id": "f101-uart-test",
-                "flash_size": FLASH_SIZE,
-                "erase_size": 0x1000u64,
+                "flash_size": format!("0x{FLASH_SIZE:X}"),
+                "erase_size": "0x1000",
                 "partitions": partitions,
-                "images": images,
             });
 
             let file = tempfile::NamedTempFile::new().unwrap();
             let mut writer = zip::ZipWriter::new(file.reopen().unwrap());
             let options = zip::write::SimpleFileOptions::default();
-            writer.start_file("info.json", options).unwrap();
-            writer.write_all(&serde_json::to_vec(&metadata).unwrap()).unwrap();
             for (name, data) in [
-                ("bootloader.bin", bootloader.as_slice()),
-                ("app.img", app.as_slice()),
-                ("script.bin", script.as_slice()),
-                ("default-regular.ttf", res.as_slice()),
+                ("info.json", serde_json::to_vec(&standard_info()).unwrap()),
+                (luatos_soc::F101_PARTITIONS_FILE, serde_json::to_vec(&layout).unwrap()),
+                ("bootloader.bin", bootloader.clone()),
+                ("app.img", app.clone()),
+                ("script.bin", script.clone()),
             ] {
                 writer.start_file(name, options).unwrap();
-                writer.write_all(data).unwrap();
+                writer.write_all(&data).unwrap();
             }
             writer.finish().unwrap();
             let mut archive = SocArchive::open(file.path().to_str().unwrap()).unwrap();
@@ -2753,6 +2753,38 @@ mod tests {
         assert!(markers.ready);
     }
 
+    /// 标准 `luat_main()` 的版本行就是就绪证据：用户烧了不含 `F101_CSDK_READY` 的自定义脚本时，
+    /// 启动核对仍然成立（真机行形如 `I/main LuatOS@F101S4 base 26.04 bsp V1001 64bit`）。
+    #[test]
+    fn main_banner_is_ready_evidence_without_csdk_marker() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_BOOT board=air8607 model=F101S4 source=banner-build\r\nI/main LuatOS@F101S4 base 26.04 bsp V1001 64bit\r\n");
+        let mut loader = loader_with(fake);
+        let markers = loader.wait_for_boot("banner-build", Duration::from_millis(200), &no_cancel()).unwrap();
+        assert_eq!(markers.boot_source, "banner-build");
+        assert!(markers.ready, "LuatOS@ 版本行必须算就绪证据");
+    }
+
+    /// 版本行的前缀边界同样要检查：`xLuatOS@` 这类形似 token 不算就绪。
+    #[test]
+    fn main_banner_needs_prefix_boundary() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"F101_CSDK_BOOT board=air8607 model=F101S4 source=banner-build\r\nxLuatOS@F101S4 base 26.04\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("banner-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("缺少就绪证据"), "{err}");
+    }
+
+    /// 版本行出现在启动行之前不算本次启动的证据（与显式就绪标记同一条规则）。
+    #[test]
+    fn main_banner_before_boot_line_is_not_evidence() {
+        let mut fake = FakeLoader::new();
+        fake.inject(b"I/main LuatOS@F101S4 base 26.04\r\nF101_CSDK_BOOT board=air8607 model=F101S4 source=banner-build\r\n");
+        let mut loader = loader_with(fake);
+        let err = format!("{:#}", loader.wait_for_boot("banner-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        assert!(err.contains("缺少就绪证据"), "boot 前的版本行不能当本次证据：{err}");
+    }
+
     /// 当前标记同样必须与包内 `source_id` 完全一致，不能只看到任意 source= 就放行。
     #[test]
     fn wait_for_boot_rejects_other_csdk_source() {
@@ -2784,7 +2816,7 @@ mod tests {
         let mut loader = loader_with(fake);
         let err = format!("{:#}", loader.wait_for_boot("build", Duration::from_millis(50), &no_cancel()).unwrap_err());
         assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
-        assert!(err.contains("已捕获就绪标记"), "错误里应说明只看到就绪标记：{err}");
+        assert!(err.contains("已捕获就绪证据"), "错误里应说明只看到就绪证据：{err}");
         assert!(err.contains("缺少带 source="), "错误里应说明缺少启动行：{err}");
     }
 
@@ -2838,7 +2870,7 @@ mod tests {
         let mut loader = loader_with(fake);
         let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
         assert!(err.contains("等待 F101 应用启动标记超时"), "boot 前的 ready 不能当本次证据：{err}");
-        assert!(err.contains("缺少就绪标记"), "错误里应指出缺少本次的就绪标记：{err}");
+        assert!(err.contains("缺少就绪证据"), "错误里应指出缺少本次的就绪证据：{err}");
     }
 
     /// L3：最新启动行还没收全时不得回退到更早的启动行/旧 source。
