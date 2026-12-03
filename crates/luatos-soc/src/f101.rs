@@ -3,8 +3,13 @@
 // 固件包使用 SDK 的统一打包格式：`info.json` 是各型号共用的标准元数据（chip/rom/script/
 // download/fs/fota/user），F101 的 NOR 布局单独放在 `partitions.json`（firmware_type/
 // flash_size/erase_size/psram/partitions）。因此归档里没有镜像清单，也不声明镜像字节数与
-// SHA-256：镜像文件由 `info.json` 的角色字段决定（bootloader.bin / rom.file / script.file），
-// 字节数与 SHA-256 在加载时按归档内容现算。本模块不硬编码任何分区地址。
+// SHA-256：镜像文件由 `info.json` 的角色字段决定（bootloader.bin / rom.file；旧包另有
+// script.file），字节数与 SHA-256 在加载时按归档内容现算。本模块不硬编码任何分区地址。
+//
+// 101 固件包不再打包 Lua 脚本：`info.json` 的 `script` 段只声明脚本镜像名与 VM 参数
+// （`file`/`lua`/`bitw`/`use-luac`/`use-debug`），归档里没有 `script.bin`，脚本分区
+// （`rom.fs.script` 与 `download.script_addr` 描述）由刷机工具用用户 Lua 文件合成 LuaDB 后写入。
+// 旧包里带 `script.bin` 时仍然作为 `script` 镜像暴露出来。
 //
 // 启动身份（`F101_CSDK_BOOT ... source=<id>`）不写在元数据里：SDK 把整行作为字面量编进
 // `app.img` 的只读段，因此从 app 镜像里提取，供刷机后的启动核对使用。
@@ -24,8 +29,9 @@ pub const F101_PARTITIONS_FILE: &str = "partitions.json";
 pub const F101_BOOTLOADER_FILE: &str = "bootloader.bin";
 /// F101 的 firmware_type（101 号固件包）。
 pub const F101_FIRMWARE_TYPE: u64 = 101;
-/// F101 完整 run 依赖的镜像分区角色：S3/S4 共用同一份 Bootloader，都只要求 bootloader/app/script。
-pub const F101_RUN_PARTITIONS: [&str; 3] = ["bootloader", "app", "script"];
+/// F101 完整 run 必需的包内镜像：S3/S4 共用同一份 Bootloader，固件包只装 Bootloader 与 App。
+/// 脚本分区由刷机工具现场合成 LuaDB 写入（新 SDK 的 101 固件包不含 script.bin）。
+pub const F101_RUN_IMAGES: [&str; 2] = ["bootloader", "app"];
 /// partitions.json 未给出 erase_size 时的缺省擦除块大小（字节）。
 pub const F101_DEFAULT_ERASE_SIZE: u64 = 4096;
 
@@ -105,6 +111,18 @@ pub struct F101Psram {
     pub size: u64,
 }
 
+/// `info.json` 的 `script` 段：现场合成脚本镜像时使用的镜像名与 VM 参数。
+///
+/// 101 固件包不含 `script.bin`，这段声明的是「刷机工具按这些参数编译并写进脚本分区」，
+/// 所以 `file` 不一定出现在归档里。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct F101ScriptVm {
+    pub file: String,
+    pub bitw: u32,
+    pub use_luac: bool,
+    pub use_debug: bool,
+}
+
 /// 校验后的分区：偏移与长度均为字节，且已确认落在 flash 容量内、互不重叠。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct F101Partition {
@@ -153,6 +171,8 @@ pub struct F101Package {
     erase_size: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     psram: Option<F101Psram>,
+    /// `info.json` 的 `script` 段：现场合成 LuaDB 时的镜像名与 VM 参数。
+    script: F101ScriptVm,
     /// app 镜像里的启动标记 source（缺省表示镜像没有 `F101_CSDK_BOOT` 启动行）。
     #[serde(skip_serializing_if = "Option::is_none")]
     source_id: Option<String>,
@@ -178,13 +198,21 @@ impl F101Package {
         let flash_size = u32::try_from(layout.flash_size).context("F101 flash_size 超出 32 位地址空间")?;
         let erase_size = u32::try_from(layout.erase_size()).context("F101 erase_size 超出 32 位地址空间")?;
         let partitions = validate_partitions(&layout, flash_size)?;
+        validate_script_partition(&info, &partitions)?;
         let (images, source_id) = load_images(&info, &partitions, archive)?;
+        let script = F101ScriptVm {
+            file: info.script.file.clone(),
+            bitw: info.script_bitw(),
+            use_luac: info.script_use_luac(),
+            use_debug: info.script_debug_mode() == 99,
+        };
         Ok(Self {
             chip: info.chip.chip_type,
             firmware_type: layout.firmware_type,
             flash_size,
             erase_size,
             psram: layout.psram(),
+            script,
             source_id,
             partitions,
             images,
@@ -225,6 +253,11 @@ impl F101Package {
     /// PSRAM 参数（未声明时为 `None`）。
     pub fn psram(&self) -> Option<F101Psram> {
         self.psram
+    }
+
+    /// `info.json` 的 `script` 段：现场合成脚本镜像时应使用的镜像名与 VM 参数。
+    pub fn script_vm(&self) -> &F101ScriptVm {
+        &self.script
     }
 
     /// app 镜像里的启动标记 source（`F101_CSDK_BOOT`/`F101_BOOT` 行）；没有启动行时为 `None`。
@@ -268,9 +301,13 @@ impl F101Package {
         })
     }
 
-    /// 完整 run 所需的镜像：S3/S4 统一为 bootloader/app/script。
+    /// 完整 run 所需的镜像：S3/S4 统一为 bootloader/app。
+    ///
+    /// 脚本分区不在其中：新 SDK 的 101 固件包不打包 `script.bin`，脚本镜像由刷机时把用户的
+    /// Lua 文件合成 LuaDB 得到；旧包里带 `script.bin` 时仍会作为 `script` 镜像出现在
+    /// [`Self::images`] 中。
     pub fn require_run_images(&self) -> Result<()> {
-        for partition in F101_RUN_PARTITIONS {
+        for partition in F101_RUN_IMAGES {
             self.require_image(partition)?;
         }
         Ok(())
@@ -352,9 +389,12 @@ fn validate_partitions(layout: &F101Layout, flash_size: u32) -> Result<Vec<F101P
     Ok(partitions)
 }
 
-/// 按 `info.json` 的角色字段加载三个镜像（bootloader.bin / rom.file / script.file）。
+/// 按 `info.json` 的角色字段加载镜像（bootloader.bin / rom.file / script.file）。
 ///
 /// 分区存在而镜像文件缺失、镜像超出分区容量都直接报错：这类包不完整，不能带着残包去写 NOR。
+/// 例外是 `script`：`info.json` 的 `script.file` 只是声明现场合成的脚本镜像名与 VM 参数，
+/// 新 SDK 的归档里本来就没有 `script.bin`，缺失时脚本分区保持「无镜像」；旧包带这个文件时
+/// 仍按角色加载。
 /// app 镜像同时用于提取启动标记 source，返回给调用方。
 fn load_images(info: &SocInfo, partitions: &[F101Partition], archive: &mut SocArchive) -> Result<(Vec<F101Image>, Option<String>)> {
     let roles = [
@@ -368,7 +408,12 @@ fn load_images(info: &SocInfo, partitions: &[F101Partition], archive: &mut SocAr
         let Some(partition) = partitions.iter().find(|partition| partition.name == partition_name) else {
             continue;
         };
+        ensure!(!file.trim().is_empty(), "F101 分区 {partition_name} 缺少 info.json 的镜像文件名");
         ensure!(is_simple_relative_file(&file), "F101 镜像文件名不安全: {file:?}（只允许简单相对文件名）");
+        // 脚本镜像由刷机时合成，归档里没有它是正常形态；其它角色缺文件说明包不完整。
+        if partition_name == "script" && !archive.exists(&file) {
+            continue;
+        }
         ensure!(archive.exists(&file), "F101 分区 {partition_name} 的镜像 {file} 不在 .soc 归档中");
         let data = archive.read(&file)?;
         ensure!(!data.is_empty(), "F101 镜像 {file} 为空");
@@ -392,6 +437,34 @@ fn load_images(info: &SocInfo, partitions: &[F101Partition], archive: &mut SocAr
     }
     images.sort_by_key(|image| image.offset);
     Ok((images, source_id))
+}
+
+/// 脚本分区在 `info.json` 里有第二份描述（`rom.fs.script.offset`、`download.script_addr`）。
+///
+/// 新包没有 `script.bin` 之后，脚本分区只能靠这两个字段和设备侧的挂载点对齐；两者与
+/// `partitions.json` 不一致时，用户脚本会被写到错误位置，因此这里直接拒绝加载。
+fn validate_script_partition(info: &SocInfo, partitions: &[F101Partition]) -> Result<()> {
+    let Some(partition) = partitions.iter().find(|partition| partition.name == "script") else {
+        return Ok(());
+    };
+    let described = [
+        (
+            "rom.fs.script.offset",
+            info.rom.fs.as_ref().and_then(|fs| fs.script.as_ref()).and_then(|script| script.offset.as_deref()),
+        ),
+        ("download.script_addr", info.download.script_addr.as_deref()),
+    ];
+    for (field, value) in described {
+        let Some(addr) = value.and_then(crate::parse_addr) else {
+            continue;
+        };
+        ensure!(
+            addr == u64::from(partition.offset),
+            "F101 固件包的 {field}=0x{addr:X} 与 partitions.json 的 script 分区 0x{:X} 不一致：脚本会被写到错误位置",
+            partition.offset
+        );
+    }
+    Ok(())
 }
 
 /// 校验镜像字节数与 SHA-256，返回归一化的小写摘要。
@@ -553,7 +626,7 @@ mod tests {
         format!("{:#}", load(info, partitions, files).expect_err("应当拒绝该固件包"))
     }
 
-    /// 标准 S3 包：分区、镜像、source_id 与 PSRAM 都来自 info.json + partitions.json。
+    /// 标准 S3 包（旧包带 script.bin）：分区、镜像、source_id 与 PSRAM 都来自 info.json + partitions.json。
     #[test]
     fn standard_package_exposes_layout_and_images() {
         let (_file, package) = fixture();
@@ -684,13 +757,53 @@ mod tests {
         assert!(load_error(info_json("f101s3"), partitions, &files).contains("size"));
     }
 
-    /// 分区存在但镜像文件缺失：包不完整，加载阶段就失败。
+    /// bootloader/app 声明了镜像却缺文件：包不完整，加载阶段就失败。
     #[test]
     fn rejects_missing_role_file() {
-        let files = fixture_files(&app_image(None), None, Some(&bootloader_image()));
+        let files = vec![("bootloader.bin".to_string(), bootloader_image())];
         let err = load_error(info_json("f101s3"), partitions_json(), &files);
-        assert!(err.contains("script.bin"), "{err}");
+        assert!(err.contains("app.img"), "{err}");
         assert!(err.contains("不在 .soc 归档中"), "{err}");
+    }
+
+    /// 新 SDK 的 101 包不打包脚本：`info.json` 仍声明 `script.file`（现场合成的镜像名与 VM 参数），
+    /// 但归档里没有 script.bin。脚本分区「无镜像」，完整 run 只要求 bootloader/app。
+    #[test]
+    fn package_without_script_image_loads() {
+        let files = fixture_files(&app_image(Some(TEST_SOURCE_ID)), None, Some(&bootloader_image()));
+        let (_file, package) = load_ok(info_json("f101s4"), partitions_json(), &files);
+        assert!(package.is_s4());
+        assert_eq!(package.images().len(), 2, "只有 bootloader/app 两个镜像");
+        assert!(package.image("script").is_none(), "脚本分区没有包内镜像");
+        assert_eq!(package.partition("script").unwrap().offset, 0x3A0000);
+        assert_eq!(package.source_id(), Some(TEST_SOURCE_ID));
+        package.require_run_images().expect("完整 run 只要求 bootloader/app");
+        // 脚本镜像不在包里，但 VM 参数照样来自 info.json 的 script 段，供现场合成镜像。
+        assert_eq!(
+            *package.script_vm(),
+            F101ScriptVm {
+                file: "script.bin".to_string(),
+                bitw: 64,
+                use_luac: true,
+                use_debug: true,
+            }
+        );
+    }
+
+    /// 脚本分区在 info.json 里的两份描述必须与 partitions.json 一致，否则用户脚本会写到错误位置。
+    #[test]
+    fn rejects_script_partition_mismatch() {
+        let files = fixture_files(&app_image(Some(TEST_SOURCE_ID)), None, Some(&bootloader_image()));
+        let mut info = info_json("f101s4");
+        info["download"]["script_addr"] = serde_json::json!("420000");
+        let err = load_error(info, partitions_json(), &files);
+        assert!(err.contains("download.script_addr"), "{err}");
+        assert!(err.contains("script 分区"), "{err}");
+
+        let mut info = info_json("f101s4");
+        info["rom"]["fs"]["script"]["offset"] = serde_json::json!("420000");
+        let err = load_error(info, partitions_json(), &files);
+        assert!(err.contains("rom.fs.script.offset"), "{err}");
     }
 
     #[test]
@@ -712,16 +825,16 @@ mod tests {
         }
     }
 
-    /// 分区不存在时没有对应镜像，`require_run_images` 报出缺哪个分区。
+    /// 角色分区不存在时没有对应镜像，`require_run_images` 报出缺哪个分区。
     #[test]
     fn require_run_images_reports_missing_partition() {
         let mut partitions = partitions_json();
-        partitions["partitions"].as_object_mut().unwrap().remove("script");
+        partitions["partitions"].as_object_mut().unwrap().remove("app");
         let files = fixture_files(&app_image(None), None, Some(&bootloader_image()));
         let (_file, package) = load_ok(info_json("f101s3"), partitions, &files);
-        assert!(package.image("script").is_none());
+        assert!(package.image("app").is_none());
         let err = format!("{:#}", package.require_run_images().unwrap_err());
-        assert!(err.contains("script"), "{err}");
+        assert!(err.contains("app"), "{err}");
     }
 
     /// 分区里没有镜像的角色（kv/littlefs/upgrade/reserved）不会被凭空补一个镜像。
@@ -754,7 +867,9 @@ mod tests {
         let info: SocInfo = crate::read_soc_info(path).expect("read_soc_info");
         assert_eq!(info.family(), ChipFamily::F101);
         assert_eq!(info.rom.file, "app.img");
-        assert_eq!(info.script.file, "script.bin");
+        assert_eq!(info.script.file, "script.bin", "info.json 仍声明现场合成的脚本镜像名与 VM 参数");
+        assert_eq!(info.script_bitw(), 64, "F101 是 64 位 VM");
+        assert!(info.script_use_luac());
         assert_eq!(info.download.bl_addr.as_deref(), Some("0"));
         assert_eq!(info.app_addr(), Some(0x020000));
         assert_eq!(info.script_addr(), 0x3A0000);
@@ -768,9 +883,10 @@ mod tests {
         assert_eq!(package.flash_size(), 16 * 1024 * 1024);
         assert_eq!(package.erase_size(), 4096);
         assert_eq!(package.partitions().len(), 7);
-        assert_eq!(package.images().len(), 3, "SDK 包只有 bootloader/app/script 三个镜像");
+        assert_eq!(package.images().len(), 2, "SDK 包只有 bootloader/app 两个镜像");
+        assert!(package.image("script").is_none(), "脚本分区由刷机工具合成，包内没有镜像");
         assert!(package.image("res").is_none(), "reserved 不是 res，不应有 res 镜像");
-        package.require_run_images().expect("完整 run 只要求 bootloader/app/script");
+        package.require_run_images().expect("完整 run 只要求 bootloader/app");
         assert_eq!(package.partition("app").unwrap().offset, 0x020000);
         assert_eq!(package.partition("script").unwrap().offset, 0x3A0000);
         assert_eq!(package.partition("kv").unwrap().offset, 0xE70000);
@@ -786,8 +902,10 @@ mod tests {
         let source = package.source_id().expect("app.img 应当带 F101_CSDK_BOOT 启动行");
         assert_eq!(source.len(), 64, "source 应为 64 位十六进制: {source}");
         assert!(source.chars().all(|c| c.is_ascii_hexdigit()), "{source}");
-        let script = package.image_bytes("script", &mut archive).expect("script bytes");
-        assert!(!script.is_empty());
+        assert!(package.image_bytes("script", &mut archive).is_err(), "包内没有脚本镜像");
+        let script_partition = package.partition("script").expect("脚本分区");
+        assert_eq!(script_partition.offset, 0x3A0000);
+        assert_eq!(script_partition.size, 0x380000);
         // PSRAM 容量随型号不同：S3 16 MiB，S4 32 MiB。
         let psram = package.psram().expect("partitions.json 应当带 PSRAM 参数");
         assert_eq!(psram.base, 0x4000_0000);

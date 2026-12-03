@@ -173,8 +173,9 @@ fn f101_prepare(soc: &str, port: &str, reset: &ResetArgs, baud: Option<u32>) -> 
     Ok((package, archive, options))
 }
 
-/// F101 脚本镜像：`--script` 是完整替换，只从用户目录构建 LuaDB（`.lua` 编译成 64 位 luac），
-/// 不读取包内 `script.bin`；没有 `--script` 时返回 `None`，由 workflow 原样写包内镜像。
+/// F101 脚本镜像：`--script` 是完整替换，只从用户目录构建 LuaDB（按 `info.json` 的 `script` 段
+/// 编译，当前是 64 位 luac），不读取包内 `script.bin`（新 SDK 的 101 包不带这个文件）；
+/// 没有 `--script` 时返回 `None`，由 workflow 决定写包内镜像还是跳过脚本分区。
 fn f101_script_overlay(package: &F101Package, script_folders: Option<&[String]>, luac_debug: u8) -> anyhow::Result<Option<Vec<u8>>> {
     let Some(folders) = script_folders.filter(|dirs| !dirs.is_empty()) else {
         return Ok(None);
@@ -182,9 +183,10 @@ fn f101_script_overlay(package: &F101Package, script_folders: Option<&[String]>,
     let partition = package.partition("script").context("F101 SOC 缺少 script 分区")?;
     let dirs: Vec<std::path::PathBuf> = folders.iter().map(std::path::PathBuf::from).collect();
     let refs: Vec<&std::path::Path> = dirs.iter().map(|path| path.as_path()).collect();
-    // 与其它型号一致：目录里的 .lua 编译为 64 位 luac（LUAT_CONF_VM_64bit 开启），不做 BK CRC；
-    // --luac-debug 按构建器语义控制调试信息。
-    let image = luatos_luadb::build::build_script_image(&refs, true, 64, false, luac_debug)?;
+    // 编译参数取 `info.json` 的 `script` 段（VM 位数、是否 luac）：SDK 就是按这段声明让刷机工具
+    // 现场合成 script.bin。101 不做 BK CRC；--luac-debug 按构建器语义控制调试信息。
+    let vm = package.script_vm();
+    let image = luatos_luadb::build::build_script_image(&refs, vm.use_luac, vm.bitw, false, luac_debug)?;
     // 容量按包内 script 分区判定；F101 写入粒度是 1 字节。
     luatos_flash::ensure_image_fits(image.len(), u64::from(partition.size), 1)?;
     Ok(Some(image))
@@ -289,10 +291,11 @@ pub(crate) fn f101_emit_report(format: &OutputFormat, command: &str, result: &st
     Ok(())
 }
 
-/// F101 全量刷机：整包镜像 + 可选自定义 script 完整镜像。
+/// F101 全量刷机：bootloader/app 整包镜像 + 可选自定义 script 完整镜像。
 ///
 /// `script_overlay` 是调用方（`trun`）已经构建好的完整镜像；为 `None` 时若给了
-/// `script_folders` 就从用户目录构建完整脚本镜像（完整替换），都没有时由 workflow 原样写包内 `script.bin`。
+/// `script_folders` 就从用户目录构建完整脚本镜像（完整替换）。两者都没有时，旧包写包内
+/// `script.bin`，新 SDK 的包（不含脚本）跳过脚本分区，保持设备上已有的脚本。
 #[allow(clippy::too_many_arguments)]
 fn f101_flash_run(
     soc: &str,
@@ -314,6 +317,14 @@ fn f101_flash_run(
     };
     if overlay.is_some() {
         event::emit_message(format, command, MessageLevel::Info, "Applying script overlay...")?;
+    } else if package.image("script").is_none() {
+        // 新 SDK 的 101 包不含脚本：run 只写 bootloader/app，别把设备上的脚本擦掉。
+        event::emit_message(
+            format,
+            command,
+            MessageLevel::Info,
+            "F101 固件包不含脚本镜像：本次只写 bootloader/app，script 分区保持设备现状；需要脚本请用 --script <Lua 目录>",
+        )?;
     }
 
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1963,20 +1974,12 @@ mod tests {
 
     /// 真实 F101 包 + 用户目录：`--script` 是完整替换，目录里的 `.lua` 编译成 64 位 luac。
     ///
-    /// 真实包（S3/S4）的 `script.bin` 都带 `main.lua` 与 `sys.lua`；包内条目一个都不能漏进结果。
+    /// 新 SDK 的 101 包本身不含脚本（`sys`/`sysplus` 由固件只读 `/lua` 提供），因此结果里
+    /// 只应出现用户目录编译后的条目。
     fn assert_real_f101_user_script_replaces_package_script(soc: &str) {
         let mut archive = SocArchive::open(soc).expect("打开真实 F101 包");
         let package = F101Package::load(&mut archive).expect("加载真实 F101 包");
-        let base = package.image_bytes("script", &mut archive).expect("读取真实 script 镜像");
-        let base_names: Vec<String> = luatos_luadb::parse_luadb(&base)
-            .expect("真实 script.bin 是合法 LuaDB")
-            .iter()
-            .map(|entry| entry.basename().to_string())
-            .collect();
-        assert!(
-            base_names.iter().any(|name| name == "sys.lua"),
-            "真实包必须带 sys.lua 才能证明它不会漏进结果: {base_names:?}"
-        );
+        assert!(package.image("script").is_none(), "SDK 不再把 Lua 脚本打进 101 固件包");
 
         let dir = tempfile::tempdir().unwrap();
         let main_source = b"local value = 42\nprint(value)\n";
@@ -2001,17 +2004,6 @@ mod tests {
             luatos_luadb::build::compile_lua_bytes(main_source, "@main.lua", luatos_luadb::LUAC_DEBUG_ALL, 64).unwrap(),
             "必须与项目现有 64 位编译器输出一致"
         );
-        // 包内条目（源码名或可能的 .luac 名）一个都不能出现；main.lua 由用户目录提供，不在此列。
-        for name in &base_names {
-            if name == "main.lua" {
-                continue;
-            }
-            assert!(!names.contains(&name.as_str()), "包内条目 {name} 不得出现在 --script 结果里: {names:?}");
-            if let Some(stem) = name.strip_suffix(".lua") {
-                let compiled = format!("{stem}.luac");
-                assert!(!names.iter().any(|output| *output == compiled), "包内条目 {name} 不得被编译进结果: {names:?}");
-            }
-        }
     }
 
     /// 真实 F101S4 包 + RTS：flash run/script 都必须走到打开目标串口，而不是参数拒绝。
@@ -2036,9 +2028,19 @@ mod tests {
         assert!(error.contains("打开 F101 目标串口"), "run + RTS 应走到打开目标串口：{error}");
         assert!(!error.contains("--rts-reset"), "RTS 不应再被参数校验拒绝：{error}");
 
+        // 新 SDK 的包不含 script.bin：flash script 没有 --script 时必须先要求脚本，不能开串口。
         let error = cmd_flash_partition("script", REAL_S4_SOC, "PR_TEST_NO_SERIAL_PORT", None, 99, 10, &OutputFormat::Text, &rts).unwrap_err();
         let error = format!("{error:#}");
-        assert!(error.contains("打开 F101 目标串口"), "script + RTS 应走到打开目标串口：{error}");
+        assert!(error.contains("--script"), "缺脚本来源时要指出怎么补脚本：{error}");
+        assert!(!error.contains("打开 F101 目标串口"), "缺脚本时不得打开目标串口：{error}");
+
+        // 给了 --script 目录后，script + RTS 同样走到打开目标串口。
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.lua"), b"print('user main')").unwrap();
+        let folders = vec![dir.path().to_str().unwrap().to_string()];
+        let error = cmd_flash_partition("script", REAL_S4_SOC, "PR_TEST_NO_SERIAL_PORT", Some(&folders), 99, 10, &OutputFormat::Text, &rts).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("打开 F101 目标串口"), "script + --script + RTS 应走到打开目标串口：{error}");
         assert!(!error.contains("--rts-reset"), "RTS 不应再被参数校验拒绝：{error}");
     }
 
@@ -2128,7 +2130,7 @@ mod tests {
         assert_eq!(package.images().len(), 3);
     }
 
-    /// 真实 SDK F101 包的只读回归（不存在则跳过）：当前三镜像 S3 包可直接 Run，全程内存，不访问硬件。
+    /// 真实 SDK F101 包的只读回归（不存在则跳过）：bootloader/app 双镜像包可直接 Run，全程内存，不访问硬件。
     #[test]
     fn real_f101_sdk_soc_is_readable_without_hardware() {
         const REAL_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S3\101\LuatOS-SoC_V1001_F101S3_101.soc";
@@ -2139,17 +2141,18 @@ mod tests {
         crate::cmd_soc::cmd_soc_info(REAL_SOC, &OutputFormat::Text).expect("真实包 soc info");
         let mut archive = SocArchive::open(REAL_SOC).expect("打开真实 F101 包");
         let package = F101Package::load(&mut archive).expect("加载真实 F101 包");
-        assert_eq!(package.images().len(), 3, "当前 SDK 的 S3 包只有 bootloader/app/script 三个镜像");
+        assert_eq!(package.images().len(), 2, "当前 SDK 的 S3 包只有 bootloader/app 两个镜像");
+        assert!(package.image("script").is_none(), "脚本分区由刷机时合成的 LuaDB 写入，包内没有镜像");
         assert!(package.image("res").is_none(), "reserved 不是 res，不应有 res 镜像");
-        package.require_run_images().expect("当前三镜像 S3 包可直接 Run");
+        package.require_run_images().expect("当前双镜像 S3 包可直接 Run");
 
         assert_eq!(
             f101_script_overlay(&package, None, 99).expect("无脚本目录时不需要构建"),
             None,
-            "没有 --script 时返回 None，由 workflow 原样写包内 script"
+            "没有 --script 时返回 None，由 workflow 决定是否写脚本分区"
         );
 
-        // --script 是完整替换：真实包里的 sys.lua 等条目不得出现在结果里。
+        // --script 只含用户目录条目：固件的 sys/sysplus 不再打包进脚本分区。
         assert_real_f101_user_script_replaces_package_script(REAL_SOC);
     }
 

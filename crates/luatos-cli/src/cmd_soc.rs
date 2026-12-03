@@ -83,6 +83,14 @@ fn print_f101_info(path: &str, package: &luatos_soc::F101Package) {
     if let Some(psram) = package.psram() {
         println!("  PSRAM:       0x{:08X}  {} MiB", psram.base, psram.size / (1024 * 1024));
     }
+    let vm = package.script_vm();
+    println!(
+        "  Script VM:   {}（{} 位，{}，调试信息{}；脚本分区由工具按此现场合成）",
+        vm.file,
+        vm.bitw,
+        if vm.use_luac { "编译为 luac" } else { "原样打包 .lua" },
+        if vm.use_debug { "保留" } else { "剥离" }
+    );
     println!(
         "  Flash:       {} 字节（{} MiB），擦除块 {} 字节",
         package.flash_size(),

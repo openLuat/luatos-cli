@@ -9,7 +9,8 @@
 //!    （res 只在显式写 res 时使用，完整 run 不写）；
 //! 4. 能力足够时不得访问 FEL；协议版本高于 2、端口打开失败等配置/兼容错误直接返回，不降级。
 //!
-//! F101S3/S4 的完整 run 一致：只要求分区读写、只写 app/script（101 布局没有 res 镜像，`reserved` 不写）。
+//! F101S3/S4 的完整 run 一致：只要求分区读写、写 app（给了 `--script` 或包内带 script.bin 时再写
+//! script；101 布局没有 res 镜像，`reserved` 不写）。
 //! F101S4 没有 FEL 恢复路径：握手失败或能力不足时直接返回含 `F101S4` 的错误，
 //! 绝不枚举 FEL、绝不写 SPI NOR；`bootloader_only` 对 S4 在访问任何硬件之前就被拒绝。
 //!
@@ -38,7 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, ensure, Context, Result};
-use luatos_soc::{F101Package, SocArchive, F101_RUN_PARTITIONS};
+use luatos_soc::{F101Package, SocArchive, F101_RUN_IMAGES};
 use serde::Serialize;
 
 use crate::f101::controller::{ChannelPair, Controller, ResetControl, EN_FEL_HOLD, EN_PULSE};
@@ -652,23 +653,29 @@ impl Plan {
                 );
                 // 整包（含 bootloader）在任何硬件动作之前读完并按元数据核对 SHA-256。
                 let bootloader = package.image_bytes("bootloader", archive)?;
-                let (script, script_custom) = match script_overlay {
-                    Some(bytes) => (custom_image(package, "script", bytes)?, true),
-                    None => (package.image_bytes("script", archive)?, false),
-                };
-                // 顺序固定：app → script（可选自定义镜像）；101 布局的 res 位置是保留区，不写。
-                let writes = vec![
-                    PlannedWrite {
-                        partition: "app".to_string(),
-                        image: package.image_bytes("app", archive)?,
-                        custom: false,
-                    },
-                    PlannedWrite {
+                // 顺序固定：app → script；101 布局的 res 位置是保留区，不写。
+                let mut writes = vec![PlannedWrite {
+                    partition: "app".to_string(),
+                    image: package.image_bytes("app", archive)?,
+                    custom: false,
+                }];
+                // 脚本分区：用户脚本优先；旧包的 script.bin 次之；新 SDK 的包两者都没有时保持设备现状。
+                match script_overlay {
+                    Some(bytes) => writes.push(PlannedWrite {
                         partition: "script".to_string(),
-                        image: script,
-                        custom: script_custom,
-                    },
-                ];
+                        image: custom_image(package, "script", bytes)?,
+                        custom: true,
+                    }),
+                    None => {
+                        if let Some(script) = package_script(package, archive)? {
+                            writes.push(PlannedWrite {
+                                partition: "script".to_string(),
+                                image: script,
+                                custom: false,
+                            });
+                        }
+                    }
+                }
                 Ok(Self {
                     bootloader: Some(bootloader),
                     writes,
@@ -680,7 +687,7 @@ impl Plan {
             F101Request::Script { overlay } => {
                 let (image, custom) = match overlay {
                     Some(bytes) => (custom_image(package, "script", bytes)?, true),
-                    None => (package.image_bytes("script", archive).context("F101 固件包缺少 script 镜像")?, false),
+                    None => (package_script(package, archive)?.with_context(missing_script_hint)?, false),
                 };
                 Ok(Self {
                     bootloader: None,
@@ -708,6 +715,7 @@ impl Plan {
                         );
                         (custom_image(package, partition, bytes)?, true)
                     }
+                    None if partition == "script" => (package_script(package, archive)?.with_context(missing_script_hint)?, false),
                     None => (package.image_bytes(partition, archive).with_context(|| format!("F101 固件包缺少 {partition} 镜像"))?, false),
                 };
                 Ok(Self {
@@ -749,9 +757,22 @@ impl Plan {
     }
 }
 
-/// 完整 run 需要的镜像角色清单（S3/S4 统一，来自 `luatos_soc`）。
+/// 完整 run 需要的包内镜像角色清单（S3/S4 统一，来自 `luatos_soc`）。
 fn run_image_list() -> String {
-    F101_RUN_PARTITIONS.join("/")
+    F101_RUN_IMAGES.join("/")
+}
+
+/// 包内脚本镜像（旧包才有）。新 SDK 的 101 固件包不打包脚本，返回 `None`。
+fn package_script(package: &F101Package, archive: &mut SocArchive) -> Result<Option<Vec<u8>>> {
+    match package.image("script") {
+        Some(_) => Ok(Some(package.image_bytes("script", archive)?)),
+        None => Ok(None),
+    }
+}
+
+/// 需要包内脚本却拿不到时的提示：引导用户用 `--script` 现场合成 LuaDB 写入脚本分区。
+fn missing_script_hint() -> String {
+    "F101 固件包不含脚本镜像（SDK 不再把 Lua 脚本打进 101 固件，script 分区由刷机时合成 LuaDB 写入）：请用 --script <Lua 目录> 指定 Lua 脚本".to_string()
 }
 
 /// 自定义镜像的前置检查：非空且不超过分区容量（其余检查在 UART 层）。
@@ -1501,16 +1522,24 @@ mod tests {
         /// F101S4 测试夹具：chip.type 换成 S4，`res` 那段几何改名为 `reserved`，
         /// 其余分区几何沿用同一份 101 布局。
         fn s4() -> Self {
-            Self::build(&["bootloader", "app", "script"], Some(SOURCE_ID), "f101s4")
+            Self::build(&["bootloader", "app", "script"], Some(SOURCE_ID), "f101s4", true)
+        }
+
+        /// 新 SDK 的 101 包：`info.json` 仍声明 `script.file`（现场合成的镜像名与 VM 参数），
+        /// 但归档里没有 script.bin；`partitions.json` 仍有 script 分区。
+        fn modern(chip_type: &str) -> Self {
+            Self::build(&["bootloader", "app", "script"], Some(SOURCE_ID), chip_type, false)
         }
 
         fn with_images(names: &[&str]) -> Self {
-            Self::build(names, Some(SOURCE_ID), "f101s3")
+            Self::build(names, Some(SOURCE_ID), "f101s3", true)
         }
 
-        /// `names` 只挑角色镜像（bootloader/app/script，其它名字忽略）；`source_id` 决定
-        /// app 镜像里是否带 `F101_CSDK_BOOT … source=` 启动行。
-        fn build(names: &[&str], source_id: Option<&str>, chip_type: &str) -> Self {
+        /// `names` 只挑角色分区（bootloader/app/script，其它名字忽略，分区分量与镜像一起取舍）；
+        /// `script_embedded` 决定归档里是否真的带 `script.bin`（`info.json` 的 `script` 段始终声明，
+        /// 新 SDK 的包只是没有这个文件）；`source_id` 决定 app 镜像里是否带
+        /// `F101_CSDK_BOOT … source=` 启动行。
+        fn build(names: &[&str], source_id: Option<&str>, chip_type: &str, script_embedded: bool) -> Self {
             let s4 = chip_type.eq_ignore_ascii_case("f101s4");
             let bootloader = egon_bootloader();
             let mut app = vec![0x11u8; 8192];
@@ -1539,7 +1568,7 @@ mod tests {
                 "version": 1,
                 "chip": {"type": chip_type},
                 "rom": {"file": "app.img"},
-                "script": {"file": "script.bin", "lua": "5.3", "bitw": 64},
+                "script": {"file": "script.bin", "lua": "5.3", "bitw": 64, "use-luac": true, "use-debug": true},
                 "download": {"bl_addr": "0", "app_addr": "20000", "script_addr": "3A0000"},
                 "user": {"log_br": "115200", "type": "soc"},
             });
@@ -1555,7 +1584,7 @@ mod tests {
                 writer.write_all(&data).unwrap();
             }
             for (partition, file_name, data) in files {
-                if names.contains(&partition) {
+                if names.contains(&partition) && (script_embedded || partition != "script") {
                     writer.start_file(file_name, options).unwrap();
                     writer.write_all(data).unwrap();
                 }
@@ -2349,6 +2378,83 @@ mod tests {
         assert_eq!(state.bootloader_flashes.len(), 0, "能力足够时不碰 FEL");
     }
 
+    /// 新 SDK 的 101 包没有 script.bin：run 只写 app，脚本分区保持设备现状。
+    #[test]
+    fn run_without_package_script_writes_app_only() {
+        let fixture = Fixture::modern("f101s4");
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(None),
+            &progress,
+            cancel,
+        )
+        .expect("无包内脚本的 run");
+
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app"], "没有脚本来源时不写 script 分区");
+        assert_eq!(state.writes[0].bytes, fixture.app.len());
+        assert_eq!(report.writes.len(), 1);
+        assert!(!report.writes[0].custom);
+        assert!(report.boot.expect("run 必须核对启动").ready);
+    }
+
+    /// 新 SDK 的 101 包 + `--script`：脚本分区写调用方合成的 LuaDB。
+    #[test]
+    fn run_with_overlay_on_scriptless_package_writes_script() {
+        let fixture = Fixture::modern("f101s4");
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let overlay = vec![0x55u8; 512];
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: Some(&overlay) },
+            &fixture.package,
+            &mut archive,
+            &options(None),
+            &progress,
+            cancel,
+        )
+        .expect("无包内脚本的 run + 自定义 LuaDB");
+
+        let state = backend.log.borrow();
+        assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert!(state.writes[1].custom, "脚本来自 --script 合成镜像");
+        assert_eq!(report.writes[1].image_bytes as usize, overlay.len());
+    }
+
+    /// `flash script` 既没有包内 script.bin、也没有 `--script` 时，报错必须指出怎么补脚本。
+    #[test]
+    fn script_without_package_image_asks_for_script_folder() {
+        let fixture = Fixture::modern("f101s4");
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Script { overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(None),
+            &progress,
+            cancel,
+        )
+        .expect_err("没有脚本来源应当失败");
+        let error = format!("{error:#}");
+        assert!(error.contains("--script"), "{error}");
+        assert!(error.contains("脚本镜像"), "{error}");
+        assert!(backend.log.borrow().writes.is_empty(), "报错前不得写 Flash");
+    }
+
     /// 能力不足（缺分区写）时同样只走 FEL 修 Bootloader，再回 UART 写分区。
     #[test]
     fn run_falls_back_to_fel_when_capabilities_are_missing() {
@@ -2560,10 +2666,10 @@ mod tests {
         assert!(state.writes.is_empty());
     }
 
-    /// S4 计划在硬件前读取并校验包内 Bootloader；缺镜像时报统一的 bootloader/app/script 清单且不碰硬件。
+    /// S4 计划在硬件前读取并校验包内 Bootloader；缺镜像时报统一的 bootloader/app 清单且不碰硬件。
     #[test]
     fn s4_run_requires_bootloader_image_before_hardware() {
-        let fixture = Fixture::build(&["app", "script"], Some(SOURCE_ID), "f101s4");
+        let fixture = Fixture::build(&["app", "script"], Some(SOURCE_ID), "f101s4", true);
         assert!(fixture.package.is_s4());
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
@@ -2581,8 +2687,8 @@ mod tests {
         .expect_err("缺 bootloader 镜像必须在硬件前报错");
 
         let text = format!("{error:#}");
-        assert!(text.contains("bootloader/app/script"), "S4 的镜像清单不含 res：{text}");
-        assert!(!text.contains("bootloader/app/script/res"), "{text}");
+        assert!(text.contains("bootloader/app"), "S4 的镜像清单不含 res，也不再要求包内脚本：{text}");
+        assert!(!text.contains("bootloader/app/script"), "{text}");
         let state = backend.log.borrow();
         assert_eq!(state.controller_opens, 0, "硬件前失败：不得打开控制器");
         assert_eq!(state.loader_opens, 0);
@@ -3259,11 +3365,11 @@ mod tests {
         assert!(state.bootloader_flashes.is_empty());
     }
 
-    /// 完整 run 仍要求 bootloader/app/script：缺 script 时任何硬件都不得打开。
+    /// 完整 run 仍要求 bootloader/app：缺 app 时任何硬件都不得打开（脚本不再是包内必需项）。
     #[test]
     fn run_requires_run_images_before_touching_hardware() {
-        let fixture = Fixture::with_images(&["bootloader", "app"]);
-        assert!(fixture.package.image("script").is_none());
+        let fixture = Fixture::with_images(&["bootloader", "script"]);
+        assert!(fixture.package.image("app").is_none());
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
         let (progress, _log) = progress_log();
@@ -3277,10 +3383,10 @@ mod tests {
             &progress,
             Arc::clone(&cancel),
         )
-        .expect_err("缺 script 镜像必须报错");
+        .expect_err("缺 app 镜像必须报错");
         let text = format!("{error:#}");
-        assert!(text.contains("bootloader/app/script"), "统一镜像清单要写全：{text}");
-        assert!(text.contains("script"), "{text}");
+        assert!(text.contains("bootloader/app"), "统一镜像清单要写全：{text}");
+        assert!(text.contains("app"), "{text}");
         let state = backend.log.borrow();
         assert_eq!(state.controller_opens, 0, "硬件前失败：不得打开控制器");
         assert_eq!(state.loader_opens, 0);
@@ -3291,7 +3397,7 @@ mod tests {
     /// run 无法核对启动标记时必须拒绝，而不是刷完再猜。
     #[test]
     fn run_requires_source_id_before_hardware() {
-        let fixture = Fixture::build(&["bootloader", "app", "script", "res"], None, "f101s3");
+        let fixture = Fixture::build(&["bootloader", "app", "script", "res"], None, "f101s3", true);
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
         let (progress, _log) = progress_log();

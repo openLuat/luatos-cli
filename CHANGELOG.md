@@ -47,6 +47,17 @@ All notable changes to this project will be documented in this file.
 - 验证状态：S3 的 2026-11-30 真机记录（旧版含 `res` 包）保持不变；**F101S4 与 `--rts-reset` 已于 2026-12-01 在 COM38 完成真机验收**（见下方「真机验收」条目），S3 未做本轮回归。
 - 验证状态（2026-12-02，COM37/CH343，目标板 F101S4）：按标准包 `LuatOS-SoC_V1001_F101S4_101.soc` 执行 `flash run --port COM37 --rts-reset --baud 2000000`，RTS 复位进入 Bootloader 握手、app（deflate + 整区读回）与 script（整区读回）写入、每次 `COMMIT` 后重连复位、启动证据（`source=d456667e…` + `LuatOS@F101S4` 版本行）全部通过；随后用不含 `F101_CSDK_READY` 的自定义脚本再跑一次 `flash run --script`，启动核对由 `LuatOS@` 版本行成立，串口抓包确认自定义脚本已执行；最后用 `flash script` 恢复包内默认脚本。
 
+### 修复
+
+#### F101：适配 SDK「固件不再内嵌脚本」的新包格式
+
+- SDK 自 2026-12-03 起从 101 固件包移除 `script.bin`：`.soc` 只装 Bootloader 与 App，`info.json` 的 `script` 段只声明现场合成的镜像名与 VM 参数（`file=script.bin`、`bitw=64`、`use-luac`、`use-debug`），脚本分区位置仍由 `rom.fs.script` 与 `download.script_addr` 描述。工具此前要求 `script` 分区必须有包内镜像，新包因此加载失败。
+- `F101Package::load` 允许「`script` 分区存在、`info.json` 声明了 `script.file`、但归档里没有这个文件」：镜像表只剩 `bootloader`/`app` 两个，`require_run_images()` 只要求它们；旧包带 `script.bin` 时仍作为 `script` 镜像暴露，行为不变。`bootloader`/`app` 缺文件仍按残包报错。脚本分区的两份元数据（`rom.fs.script.offset`、`download.script_addr`）与 `partitions.json` 不一致时在加载阶段直接拒绝，避免把用户脚本写到错误位置。
+- 新增 `F101ScriptVm`（`F101Package::script_vm()`）：`--script` 目录现在按 `info.json` 的 `script` 段编译（VM 位数、是否 luac），不再硬编码 64 位；`soc info` 增加 `Script VM` 一行（文本）与 `script` 字段（JSON）。
+- `flash run` 不再要求包内脚本：有 `--script`（或旧包的 `script.bin`）就写脚本分区，两者都没有时只写 app 并打印「脚本分区保持设备现状」的提示；`flash script` 在既无包内脚本、又没给 `--script`/`--bin` 时于打开串口前报错，提示用 `--script <Lua 目录>` 现场合成 LuaDB。`soc info` 对脚本分区显示 `<无镜像>`。
+- 启动就绪证据不变：`F101_CSDK_BOOT ... source=` 仍是启动身份，新固件不再打印 `F101_CSDK_READY`，就绪证据由 `luat_main()` 的 `LuatOS@<型号>` 版本行提供（既有逻辑已兼容）。
+- 验证状态（2026-12-03，COM37/CH343，F101S4，RTS→RESET；包为恢复 `script` 段后的 `LuatOS-SoC_V1001_F101S4_101.soc`，`source_id=42cdd9e4…`）：`flash run --script` 写 app 2892304 字节（deflate、整区读回）+ script 593 字节自定义 LuaDB（读回），启动证据 `source=` 与 `LuatOS@F101S4 base 26.04 bsp V1001 64bit` 均通过，串口确认脚本从 `/luadb` 运行；`flash script --script`（另有 `--bin` 路径此前用 `build filesystem --bitw 64` 生成的镜像验证）只写脚本分区，RTS 复位后运行对应脚本；`flash script` 不带脚本来源时在开串口前报错并提示 `--script`；不带 `--script` 的 `flash run` 只写 app，设备上已有脚本继续运行；脚本分区没有 `main.lua` 时固件打印 `module 'main' not found`，启动核对仍由 `LuatOS@` 版本行成立。Bootloader 未改动、未走 FEL。未做断电冷启动（该台架没有电源控制）。
+
 ### 移除
 
 - 移除 `luatos-log-ffi` crate、C ABI 示例/文档及 Release 动态库产物；`luatos-log` 的 Rust 日志解析能力保持不变。
