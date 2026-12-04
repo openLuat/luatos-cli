@@ -1192,12 +1192,15 @@ impl Session<'_> {
         Ok(())
     }
 
-    /// 重新建立 loader 会话：丢弃旧会话 → 打开新 UART → RTS/EN 复位或人工提示 → HELLO → 复核能力 → 切速。
+    /// 重新建立 loader 会话：丢弃旧会话 → 打开新 UART → RTS/EN 复位或人工提示 → HELLO → 切速。
     ///
     /// COMMITTED 只能靠真正复位解除（`RESET`、目标串口 RTS 脉冲、EN 脉冲/断电、或人工复位）：
     /// 设备会忽略不同会话号的 `HELLO`，所以这一步必须带复位；只换会话号是无效的。
-    /// FEL 更新 Bootloader 之后的回连也复用它。
-    pub(crate) fn reenter_loader(&mut self) -> Result<()> {
+    ///
+    /// 这里**不做**能力门禁：更新 Bootloader 之后「握手成功但能力仍缺」必须由调用方的
+    /// [`Session::reassess`] 报出具体原因并停下，否则会被误当成「回连握手失败」再擦写一次
+    /// Bootloader（来回擦写只会增加变砖概率）。
+    pub(crate) fn reconnect_loader(&mut self) -> Result<()> {
         // 旧会话已经不可用；同一个串口也不能同时打开两次，所以先丢掉再打开。
         self.loader = None;
         let mut loader = self.open_loader()?;
@@ -1210,13 +1213,23 @@ impl Session<'_> {
                 self.config.uart_timeout.as_secs_f32()
             ),
         };
+        self.adopt_loader(loader, info)
+    }
+
+    /// [`Session::reconnect_loader`] + 能力门禁：后续分区写入要求加载器满足本次操作的能力位。
+    ///
+    /// `drive` 在写下一个分区/擦除之前用它换会话；只更新 Bootloader 之后的回连走
+    /// [`Session::reconnect_loader`]，把能力判定留给 `assess`。
+    pub(crate) fn reenter_loader(&mut self) -> Result<()> {
+        self.reconnect_loader()?;
+        let info = self.hello.context("尚未与 F101 串口加载器握手")?;
         ensure!(
             info.supports(self.required),
             "重新握手后加载器仍缺少{}（能力字 0x{:08X}），后续分区不再写入",
             missing_text(&info, self.required),
             info.capabilities
         );
-        self.adopt_loader(loader, info)
+        Ok(())
     }
 
     /// 采用已握手的加载器：切速并记录证据。
@@ -1557,7 +1570,7 @@ mod tests {
     use super::*;
     use crate::f101::controller::{ControllerLink, OP_OFF, OP_ON};
     use crate::f101::fel::FelProbeError;
-    use crate::f101::uart::{partition_id, Codec, PARTITION_APP, PARTITION_BOOTLOADER, PARTITION_FLAG_READ};
+    use crate::f101::uart::{partition_id, Codec, HostRejected, PARTITION_APP, PARTITION_BOOTLOADER, PARTITION_FLAG_READ};
 
     /// 测试分区表：几何与 101 布局一致（16 MiB NOR，6 个分区连成整片）。
     const TEST_PARTITIONS: [(&str, u32, u32); 6] = [
@@ -1717,6 +1730,8 @@ mod tests {
         partitions: Option<Vec<(u32, u32, u32)>>,
         /// UART 维护写 Bootloader 失败。
         fail_bootloader_maintenance: bool,
+        /// UART 维护写 Bootloader 被主机侧校验拒绝（镜像不是 eGON 之类）。
+        reject_bootloader_maintenance: bool,
     }
 
     impl LoaderScript {
@@ -1729,6 +1744,7 @@ mod tests {
                 fail_rts: false,
                 partitions: None,
                 fail_bootloader_maintenance: false,
+                reject_bootloader_maintenance: false,
             }
         }
 
@@ -1741,6 +1757,7 @@ mod tests {
                 fail_rts: false,
                 partitions: None,
                 fail_bootloader_maintenance: false,
+                reject_bootloader_maintenance: false,
             }
         }
 
@@ -1753,6 +1770,7 @@ mod tests {
                 fail_rts: false,
                 partitions: None,
                 fail_bootloader_maintenance: false,
+                reject_bootloader_maintenance: false,
             }
         }
 
@@ -1784,6 +1802,11 @@ mod tests {
 
         fn fail_bootloader_maintenance(mut self) -> Self {
             self.fail_bootloader_maintenance = true;
+            self
+        }
+
+        fn reject_bootloader_maintenance(mut self) -> Self {
+            self.reject_bootloader_maintenance = true;
             self
         }
     }
@@ -2144,6 +2167,9 @@ mod tests {
             self.note(format!("maint-boot@{}", self.session_id));
             if self.script.fail_bootloader_maintenance {
                 bail!("模拟 UART 维护写 Bootloader 失败");
+            }
+            if self.script.reject_bootloader_maintenance {
+                return Err(anyhow::Error::new(HostRejected("模拟镜像不是 eGON".to_string())));
             }
             self.log.borrow_mut().committed = true;
             Ok(WriteReport {
@@ -2670,6 +2696,172 @@ mod tests {
         assert_eq!(state.bootloader_maintenance.len(), 1, "UART 维护写确实尝试过");
         assert!(state.bootloader_flashes.is_empty(), "FEL 写入失败");
         assert!(state.writes.is_empty(), "Bootloader 没更成就不得写其他分区");
+    }
+
+    /// UART 维护写成功但回连握手失败：必须降级 FEL 重写一次。
+    #[test]
+    fn uart_update_then_reconnect_fails_falls_back_to_fel() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        // 第二段脚本完全不应答（回连握手失败），第三段给 FEL 之后的回连。
+        let mut backend = FakeBackend::new(vec![stale_loader(), LoaderScript::missing(), updated_loader()]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("回连握手失败后应当降级 FEL");
+
+        let update = report.bootloader_update.expect("报告必须记录更新通道");
+        assert_eq!(update.channel, BootloaderChannel::Fel);
+        let state = backend.log.borrow();
+        assert_eq!(state.bootloader_maintenance.len(), 1, "UART 维护写确实成功过一次");
+        assert_eq!(state.bootloader_flashes.len(), 1, "回连失败必须用 FEL 重写一次");
+    }
+
+    /// 主机侧校验失败：不写任何字节，也不降级 FEL。
+    #[test]
+    fn host_side_rejection_after_uart_attempt_does_not_fall_back_to_fel() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![stale_loader().reject_bootloader_maintenance()]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("主机侧校验失败必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("主机侧校验失败"), "{text}");
+        assert!(text.contains("不降级 FEL"), "{text}");
+        let state = backend.log.borrow();
+        assert_eq!(state.bootloader_maintenance.len(), 1, "维护写尝试过");
+        assert!(state.bootloader_flashes.is_empty(), "主机侧拒绝不得降级 FEL");
+        assert!(state.writes.is_empty(), "Bootloader 没更成就不得写其他分区");
+    }
+
+    /// UART 维护写成功、回连失败、FEL 也失败：措辞必须说「回连失败」而不是「维护写失败」。
+    #[test]
+    fn both_channels_failing_after_uart_write_success_uses_the_right_wording() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![stale_loader(), LoaderScript::missing()]);
+        backend.log.borrow_mut().fail_fel = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("两条通道都没能让设备回来必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("UART 维护写之后回连失败，FEL 也未成功"), "{text}");
+        assert!(text.contains("设备可能已无法从 NOR 启动"), "{text}");
+        assert!(text.contains("按住 FEL 上电"), "{text}");
+    }
+
+    /// FEL 写入成功但回连握手失败：错误同样要写「设备可能已无法从 NOR 启动」。
+    #[test]
+    fn fel_update_then_reconnect_fails_reports_both_channels_failed() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        // 第一段给 UART 维护写，之后两段都应答不上（第二段被队列复用）。
+        let mut backend = FakeBackend::new(vec![stale_loader(), LoaderScript::missing()]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("FEL 写完回连失败必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("UART 维护写之后回连失败，FEL 也未成功"), "{text}");
+        assert!(text.contains("设备可能已无法从 NOR 启动"), "{text}");
+        assert!(text.contains("按住 FEL 上电"), "{text}");
+        let state = backend.log.borrow();
+        assert_eq!(state.bootloader_maintenance.len(), 1);
+        assert_eq!(state.bootloader_flashes.len(), 1, "FEL 确实写过一次");
+    }
+
+    /// 根本没有 UART 会话时，不得声称「UART 维护写也失败」。
+    #[test]
+    fn both_channels_failing_without_uart_session_uses_the_right_wording() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        backend.log.borrow_mut().fail_fel = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let options = F101Options {
+            port: String::new(),
+            ..authorized_options(Some("COM15"))
+        };
+        let error = execute(
+            &mut backend,
+            F101Request::BootloaderOnly,
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("FEL 写入失败必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("没有可用的 UART 会话，FEL 更新未成功"), "{text}");
+        assert!(!text.contains("UART 维护写与 FEL 均未成功"), "没有 UART 会话就不能声称维护写失败：{text}");
+        assert!(!text.contains("回连失败"), "没有 UART 会话就谈不上回连：{text}");
+        assert!(text.contains("设备可能已无法从 NOR 启动"), "{text}");
+        assert!(text.contains("按住 FEL 上电"), "{text}");
+        assert_eq!(backend.log.borrow().loader_opens, 0, "没有目标串口就不该打开 UART");
+    }
+
+    /// 回连握手成功但能力仍缺：报错停下，不得再经 FEL 擦写一次。
+    #[test]
+    fn reconnect_after_update_with_missing_capabilities_stops_without_second_write() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        // 两个会话都缺分区读写：UART 更新 Bootloader 之后能力不会凭空变出来。
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_DEVICE_CONTROL), LoaderScript::uart(CAP_DEVICE_CONTROL)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("回连后能力仍缺必须停下");
+        let text = format!("{error:#}");
+        assert!(text.contains("不再二次写入"), "{text}");
+        assert!(text.contains("分区读写"), "错误要保留具体缺什么：{text}");
+        let state = backend.log.borrow();
+        assert_eq!(state.bootloader_maintenance.len(), 1, "只允许写一次");
+        assert!(state.bootloader_flashes.is_empty(), "能力仍缺不得触发第二次擦写");
     }
 
     // ─── 握手失败：FEL 只修 Bootloader，然后 UART 写全部分区 ───

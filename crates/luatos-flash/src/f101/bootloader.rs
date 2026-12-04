@@ -1,6 +1,6 @@
 //! F101 Bootloader 更新：判定、失败分类与 UART→FEL 编排。
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use luatos_soc::F101Package;
 
 use crate::f101::uart::{partition_id, HelloInfo, HostRejected, PartitionInfo};
@@ -152,16 +152,18 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
 
     if session.loader.is_some() {
         match session.write_bootloader_over_uart(image) {
-            Ok(_) => {
+            Ok(report) => {
                 session.emit(0.0, "Bootloader 已通过 UART 维护写更新，重新握手核对");
-                match session.reenter_loader() {
+                match session.reconnect_loader() {
                     Ok(()) => {
+                        // 握手成功：能力够不够、几何一致不一致都交给 assess，避免被误判成
+                        // 「回连握手失败」而再擦写一次 Bootloader。
                         if let Some(still) = session.reassess()? {
                             anyhow::bail!("UART 更新 Bootloader 后加载器仍不满足要求（{}）：不再二次写入，请人工检查设备", describe(&still));
                         }
                         return Ok(UpdateOutcome {
                             channel: BootloaderChannel::Uart,
-                            readback_verified: true,
+                            readback_verified: report.nor_readback_verified,
                         });
                     }
                     Err(error) => {
@@ -191,7 +193,10 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
             readback_verified: true,
         });
     }
-    session.reenter_loader().context("FEL 更新 Bootloader 后重新握手失败")?;
+    // 只回连、不做能力门禁：能力仍缺要由下面的 assess 报出来，不能报成「重新握手失败」。
+    session
+        .reconnect_loader()
+        .map_err(|error| error.context(both_channels_failed_note(uart_attempted, uart_write_failed)))?;
     if let Some(still) = session.reassess()? {
         anyhow::bail!("FEL 更新 Bootloader 后加载器仍不满足要求（{}）：不再二次写入，请人工检查设备", describe(&still));
     }
