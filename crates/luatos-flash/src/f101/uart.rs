@@ -109,7 +109,7 @@ pub const PARTITION_SCRIPT: u32 = 1;
 pub const PARTITION_KV: u32 = 2;
 /// 分区 ID：littlefs。
 pub const PARTITION_LITTLEFS: u32 = 3;
-/// 分区 ID：bootloader（本工具不通过 UART 写入）。
+/// 分区 ID：bootloader（普通写拒绝，只能走 `write_bootloader_maintenance` 的维护写）。
 pub const PARTITION_BOOTLOADER: u32 = 4;
 /// 分区 ID：upgrade（只读，本工具不通过 UART 写入）。
 pub const PARTITION_UPGRADE: u32 = 5;
@@ -677,6 +677,22 @@ pub struct BootMarkers {
 
 // ─── 加载器 ──────────────────────────────────────────────────────────────────
 
+/// 主机侧前置校验失败：包或镜像本身有问题，调用方不得降级到 FEL 重试。
+#[derive(Debug)]
+pub struct HostRejected(pub String);
+
+impl std::fmt::Display for HostRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "主机侧校验失败：{}", self.0)
+    }
+}
+
+impl std::error::Error for HostRejected {}
+
+fn host_reject(message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(HostRejected(message.into()))
+}
+
 /// F101 串口加载器会话。
 pub struct UartLoader<L: UartLink = SerialLink> {
     link: L,
@@ -882,7 +898,7 @@ impl<L: UartLink> UartLoader<L> {
     /// 只允许 app/script/kv/littlefs/res：
     /// - app 沿用参考主机的 8/16 字节 `BEGIN`；script/kv/littlefs 走 20 字节分区形式；
     /// - `res` 先发一次 `MAINTAIN`，再走 20 字节分区形式；
-    /// - `bootloader`/`upgrade` 一律拒绝（本工具不通过 UART 写这两个分区）；
+    /// - `bootloader`/`upgrade` 一律拒绝（bootloader 走 [`Self::write_bootloader_maintenance`] 的维护写）；
     /// - 写前校验镜像非空、不超分区容量、与固件包声明的字节数/SHA-256 一致；
     /// - app 还要求不超过握手返回的 `app_limit`。
     ///
@@ -902,6 +918,43 @@ impl<L: UartLink> UartLoader<L> {
             "自定义镜像只允许写 script/kv/littlefs，{partition} 必须使用固件包内镜像（保留包内 SHA-256 校验）"
         );
         self.write_partition_inner(package, partition, image, false, on_progress, cancel)
+    }
+
+    /// 通过 UART 维护写更新 Bootloader：`MAINTAIN(4)` → 20 字节 `BEGIN` → `DATA` → `COMMIT`。
+    ///
+    /// 主机侧前置校验（包内字节数/SHA-256、分区容量、eGON 结构）失败时返回 [`HostRejected`]，
+    /// 调用方据此判定「不该降级到 FEL」；设备侧与通信失败是普通错误，调用方降级 FEL。
+    pub fn write_bootloader_maintenance(&mut self, package: &F101Package, image: &[u8], on_progress: &ProgressCallback, cancel: &AtomicBool) -> Result<WriteReport> {
+        let meta = package.partition("bootloader").ok_or_else(|| host_reject("F101 固件包缺少 bootloader 分区"))?;
+        if image.is_empty() {
+            return Err(host_reject("F101 bootloader 镜像为空"));
+        }
+        if let Err(error) = verify_package_image(package, "bootloader", image) {
+            return Err(host_reject(format!("{error:#}")));
+        }
+        let image_size = u32::try_from(image.len()).map_err(|_| host_reject("F101 bootloader 镜像长度超出 32 位"))?;
+        if image_size > meta.size {
+            return Err(host_reject(format!("F101 bootloader 镜像 {image_size} 字节超出分区容量 {} 字节", meta.size)));
+        }
+        if let Err(error) = super::egon_image_valid(image, meta.size) {
+            return Err(host_reject(format!("{error:#}")));
+        }
+
+        check_cancel(cancel)?;
+        let hello = self.negotiated()?;
+        hello.require_capability(CAP_MAINTENANCE, "bootloader 维护写入")?;
+        let entries = self.partinfo()?;
+        let info = entries
+            .get(PARTITION_BOOTLOADER as usize)
+            .with_context(|| format!("加载器 PARTINFO 没有 bootloader 分区（第 {} 项，共 {} 项）", PARTITION_BOOTLOADER, entries.len()))?;
+        ensure!(
+            info.allows(PARTITION_FLAG_MAINTENANCE),
+            "加载器不允许维护写 bootloader（PARTINFO flags 0x{:02X} 缺少 0x{:02X}）",
+            info.flags,
+            PARTITION_FLAG_MAINTENANCE
+        );
+        self.maintain(PARTITION_BOOTLOADER).context("申请 bootloader 维护写授权失败")?;
+        self.transfer_and_commit("bootloader", PARTITION_BOOTLOADER, image, on_progress, cancel)
     }
 
     /// `verify_package` 为 false 时跳过包内字节数/SHA-256 核对（仅自定义镜像路径）。
@@ -945,84 +998,10 @@ impl<L: UartLink> UartLoader<L> {
             info.flags
         );
         check_cancel(cancel)?;
-
-        let (codec, packed) = choose_payload(image, &hello)?;
-        let packed_size = u32::try_from(packed.len()).with_context(|| format!("F101 {partition} 传输长度超出 32 位"))?;
-        let frame_bytes = self.frame_bytes(&hello);
-        let image_crc32 = crc32fast::hash(image);
-        report(
-            on_progress,
-            partition,
-            0.0,
-            &format!(
-                "串口写入 {partition} {image_size} 字节（{codec}，传输 {packed_size} 字节，{frame_bytes} 字节帧）",
-                codec = codec.name()
-            ),
-        );
-
         if id == PARTITION_RES {
             self.maintain(id).context("申请 res 维护写授权失败")?;
         }
-
-        let mut begin = Vec::with_capacity(20);
-        begin.extend_from_slice(&image_size.to_le_bytes());
-        begin.extend_from_slice(&image_crc32.to_le_bytes());
-        if id != PARTITION_APP || codec == Codec::Deflate {
-            begin.extend_from_slice(&packed_size.to_le_bytes());
-            begin.extend_from_slice(&codec.code().to_le_bytes());
-        }
-        if id != PARTITION_APP {
-            begin.extend_from_slice(&id.to_le_bytes());
-        }
-        let body = self.exchange(CMD_BEGIN, &begin, self.timing.response, NORMAL_ATTEMPTS, None)?;
-        ensure!(body.len() == 4, "BEGIN 应答长度应为 4 字节，实际 {}", body.len());
-        ensure!(read_u32(&body, 0) == 0, "BEGIN 应答的已接收字节数不为 0（{:02X?}）", body);
-
-        let mut offset = 0usize;
-        while offset < packed.len() {
-            check_cancel(cancel)?;
-            let end = (offset + frame_bytes).min(packed.len());
-            let chunk = &packed[offset..end];
-            let mut request = Vec::with_capacity(4 + chunk.len());
-            request.extend_from_slice(&(offset as u32).to_le_bytes());
-            request.extend_from_slice(chunk);
-            let timeout = self.timing.response + Duration::from_secs_f64(10.0 * chunk.len() as f64 / f64::from(self.baud));
-            let body = self.exchange(CMD_DATA, &request, timeout, NORMAL_ATTEMPTS, None)?;
-            ensure!(body.len() == 4, "DATA 应答长度应为 4 字节，实际 {}", body.len());
-            let received = read_u32(&body, 0) as usize;
-            ensure!(received == end, "DATA 应答的已接收字节数 {received} 与本机已发送 {end} 不一致");
-            offset = end;
-            report(
-                on_progress,
-                partition,
-                percent(offset, packed.len()) * 0.9,
-                &format!("传输 {partition} {offset}/{} 字节", packed.len()),
-            );
-        }
-
-        check_cancel(cancel)?;
-        let mut commit_progress = |progress: u32| {
-            let ratio = if image_size == 0 { 1.0 } else { (f64::from(progress) / f64::from(image_size)).min(1.0) };
-            report(
-                on_progress,
-                partition,
-                (90.0 + ratio * 9.5) as f32,
-                &format!("设备擦写并读回 {partition} {progress}/{image_size} 字节"),
-            );
-        };
-        // COMMIT 不自动重发：擦写已经开始，重发只会打扰设备的单次提交。
-        let _commit = self.exchange(CMD_COMMIT, &[], self.timing.commit, ONCE_ONLY, Some(&mut commit_progress))?;
-        report(on_progress, partition, 100.0, &format!("{partition} 已写入并整区读回核对"));
-        Ok(WriteReport {
-            partition: partition.to_string(),
-            partition_id: id,
-            image_size,
-            image_crc32,
-            codec,
-            packed_size,
-            frame_bytes,
-            nor_readback_verified: true,
-        })
+        self.transfer_and_commit(partition, id, image, on_progress, cancel)
     }
 
     /// 独立擦除分区，只允许 kv/littlefs；成功应答的字节数必须等于分区容量。
@@ -1137,7 +1116,8 @@ impl<L: UartLink> UartLoader<L> {
         base.min(hello.data_limit())
     }
 
-    fn partinfo(&mut self) -> Result<Vec<PartitionInfo>> {
+    /// 查询 `PARTINFO`（条目顺序即协议分区 ID）。
+    pub fn partinfo(&mut self) -> Result<Vec<PartitionInfo>> {
         self.ensure_capability(CAP_PARTITION, "分区读写")?;
         let body = self.exchange(CMD_PARTINFO, &[], self.timing.response, NORMAL_ATTEMPTS, None)?;
         ensure!(body.len() >= 4, "PARTINFO 应答长度 {} 小于 4 字节", body.len());
@@ -1163,6 +1143,88 @@ impl<L: UartLink> UartLoader<L> {
         let body = self.exchange(CMD_MAINTAIN, &payload, self.timing.response, NORMAL_ATTEMPTS, None)?;
         ensure!(body == payload, "加载器未接受维护目标 {id}（应答载荷 {:02X?}）", body);
         Ok(())
+    }
+
+    /// 编码选择 → `BEGIN` → `DATA` → `COMMIT`，返回写入证据。
+    ///
+    /// 调用方负责此前的全部校验与（维护写场景的）`MAINTAIN` 授权。
+    fn transfer_and_commit(&mut self, partition: &str, id: u32, image: &[u8], on_progress: &ProgressCallback, cancel: &AtomicBool) -> Result<WriteReport> {
+        check_cancel(cancel)?;
+        let hello = self.negotiated()?;
+        let (codec, packed) = choose_payload(image, &hello)?;
+        let packed_size = u32::try_from(packed.len()).context("F101 传输长度超出 32 位")?;
+        let frame_bytes = self.frame_bytes(&hello);
+        let image_size = u32::try_from(image.len()).context("F101 镜像长度超出 32 位")?;
+        let image_crc32 = crc32fast::hash(image);
+        report(
+            on_progress,
+            partition,
+            0.0,
+            &format!(
+                "串口写入 {partition} {image_size} 字节（{codec}，传输 {packed_size} 字节，{frame_bytes} 字节帧）",
+                codec = codec.name()
+            ),
+        );
+
+        let mut begin = Vec::with_capacity(20);
+        begin.extend_from_slice(&image_size.to_le_bytes());
+        begin.extend_from_slice(&image_crc32.to_le_bytes());
+        if id != PARTITION_APP || codec == Codec::Deflate {
+            begin.extend_from_slice(&packed_size.to_le_bytes());
+            begin.extend_from_slice(&codec.code().to_le_bytes());
+        }
+        if id != PARTITION_APP {
+            begin.extend_from_slice(&id.to_le_bytes());
+        }
+        let body = self.exchange(CMD_BEGIN, &begin, self.timing.response, NORMAL_ATTEMPTS, None)?;
+        ensure!(body.len() == 4, "BEGIN 应答长度应为 4 字节，实际 {}", body.len());
+        ensure!(read_u32(&body, 0) == 0, "BEGIN 应答的已接收字节数不为 0（{:02X?}）", body);
+
+        let mut offset = 0usize;
+        while offset < packed.len() {
+            check_cancel(cancel)?;
+            let end = (offset + frame_bytes).min(packed.len());
+            let chunk = &packed[offset..end];
+            let mut request = Vec::with_capacity(4 + chunk.len());
+            request.extend_from_slice(&(offset as u32).to_le_bytes());
+            request.extend_from_slice(chunk);
+            let timeout = self.timing.response + Duration::from_secs_f64(10.0 * chunk.len() as f64 / f64::from(self.baud));
+            let body = self.exchange(CMD_DATA, &request, timeout, NORMAL_ATTEMPTS, None)?;
+            ensure!(body.len() == 4, "DATA 应答长度应为 4 字节，实际 {}", body.len());
+            let received = read_u32(&body, 0) as usize;
+            ensure!(received == end, "DATA 应答的已接收字节数 {received} 与本机已发送 {end} 不一致");
+            offset = end;
+            report(
+                on_progress,
+                partition,
+                percent(offset, packed.len()) * 0.9,
+                &format!("传输 {partition} {offset}/{} 字节", packed.len()),
+            );
+        }
+
+        check_cancel(cancel)?;
+        let mut commit_progress = |progress: u32| {
+            let ratio = if image_size == 0 { 1.0 } else { (f64::from(progress) / f64::from(image_size)).min(1.0) };
+            report(
+                on_progress,
+                partition,
+                (90.0 + ratio * 9.5) as f32,
+                &format!("设备擦写并读回 {partition} {progress}/{image_size} 字节"),
+            );
+        };
+        // COMMIT 不自动重发：擦写已经开始，重发只会打扰设备的单次提交。
+        let _commit = self.exchange(CMD_COMMIT, &[], self.timing.commit, ONCE_ONLY, Some(&mut commit_progress))?;
+        report(on_progress, partition, 100.0, &format!("{partition} 已写入并整区读回核对"));
+        Ok(WriteReport {
+            partition: partition.to_string(),
+            partition_id: id,
+            image_size,
+            image_crc32,
+            codec,
+            packed_size,
+            frame_bytes,
+            nor_readback_verified: true,
+        })
     }
 
     /// 发一条命令并收应答；`busy` 只对 COMMIT/ERASE 的 BUSY 帧回调，并重置等待窗口。
@@ -1594,6 +1656,47 @@ mod tests {
             let script = b"script-image-for-f101-uart-test".to_vec();
             let res = b"res-font-image".to_vec();
             let bootloader = b"bootloader-image".to_vec();
+            let partitions: serde_json::Map<String, serde_json::Value> = TEST_PARTITIONS
+                .iter()
+                .map(|(name, offset, size, _)| (name.to_string(), serde_json::json!({"offset": format!("0x{offset:X}"), "size": format!("0x{size:X}")})))
+                .collect();
+            let layout = serde_json::json!({
+                "firmware_type": 101,
+                "flash_size": format!("0x{FLASH_SIZE:X}"),
+                "erase_size": "0x1000",
+                "partitions": partitions,
+            });
+
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let mut writer = zip::ZipWriter::new(file.reopen().unwrap());
+            let options = zip::write::SimpleFileOptions::default();
+            for (name, data) in [
+                ("info.json", serde_json::to_vec(&standard_info()).unwrap()),
+                (luatos_soc::F101_PARTITIONS_FILE, serde_json::to_vec(&layout).unwrap()),
+                ("bootloader.bin", bootloader.clone()),
+                ("app.img", app.clone()),
+                ("script.bin", script.clone()),
+            ] {
+                writer.start_file(name, options).unwrap();
+                writer.write_all(&data).unwrap();
+            }
+            writer.finish().unwrap();
+            let mut archive = SocArchive::open(file.path().to_str().unwrap()).unwrap();
+            let package = F101Package::load(&mut archive).unwrap();
+            Self {
+                _file: file,
+                package,
+                app,
+                script,
+                res,
+                bootloader,
+            }
+        }
+
+        fn with_bootloader(bootloader: Vec<u8>) -> Self {
+            let app = compressible(8192);
+            let script = b"script-image-for-f101-uart-test".to_vec();
+            let res = b"res-font-image".to_vec();
             let partitions: serde_json::Map<String, serde_json::Value> = TEST_PARTITIONS
                 .iter()
                 .map(|(name, offset, size, _)| (name.to_string(), serde_json::json!({"offset": format!("0x{offset:X}"), "size": format!("0x{size:X}")})))
@@ -2514,6 +2617,170 @@ mod tests {
         assert!(err.contains("用户取消"), "{err}");
         assert_eq!(loader.link().committed, 0, "取消后不得 COMMIT");
         assert!(loader.link().transfer.len() < fixture.app.len());
+    }
+
+    // ─── Bootloader 维护写 ───
+
+    /// eGON 引导镜像（8192 字节，`jal x0, 0x40`），能通过主机侧与设备侧校验。
+    fn egon_bootloader() -> Vec<u8> {
+        const SIZE: usize = 8192;
+        let mut image = vec![0u8; SIZE];
+        let offset = 0x40u32;
+        let instruction = 0x6f | (((offset >> 12) & 0xff) << 12) | (((offset >> 11) & 1) << 20) | (((offset >> 1) & 0x3ff) << 21) | (((offset >> 20) & 1) << 31);
+        image[..4].copy_from_slice(&instruction.to_le_bytes());
+        image[4..12].copy_from_slice(b"eGON.BT0");
+        image[16..20].copy_from_slice(&(SIZE as u32).to_le_bytes());
+        let mut sum = 0u32;
+        for (index, chunk) in image.as_chunks::<4>().0.iter().enumerate() {
+            let word = if index == 3 { 0x5f0a_6c39 } else { u32::from_le_bytes(*chunk) };
+            sum = sum.wrapping_add(word);
+        }
+        image[12..16].copy_from_slice(&sum.to_le_bytes());
+        image
+    }
+
+    /// 带 eGON bootloader 镜像的夹具（包内 `bootloader.bin` 就是这份镜像）。
+    fn bootloader_fixture() -> (Fixture, Vec<u8>) {
+        let image = egon_bootloader();
+        (Fixture::with_bootloader(image.clone()), image)
+    }
+
+    #[test]
+    fn write_bootloader_requires_single_maintain_before_begin() {
+        let (fixture, image) = bootloader_fixture();
+        let mut loader = loader_with(FakeLoader::new());
+        loader.hello().unwrap();
+        let (on_progress, _log) = collect_progress();
+        let report = loader
+            .write_bootloader_maintenance(&fixture.package, &image, &on_progress, &no_cancel())
+            .expect("维护写 bootloader 成功");
+        assert_eq!(report.partition_id, PARTITION_BOOTLOADER);
+        assert!(report.nor_readback_verified);
+        assert_eq!(loader.link().maintained, vec![PARTITION_BOOTLOADER]);
+        let maintain = loader.link().requests.iter().position(|(command, ..)| *command == CMD_MAINTAIN).unwrap();
+        let begin = loader.link().requests.iter().position(|(command, ..)| *command == CMD_BEGIN).unwrap();
+        assert!(maintain < begin, "MAINTAIN 必须在 BEGIN 之前");
+        assert_eq!(loader.link().count(CMD_MAINTAIN), 1, "一次写入只授权一次");
+        assert_eq!(loader.link().begin.unwrap().4, PARTITION_BOOTLOADER, "BEGIN 必须带分区 ID 4");
+        assert_eq!((report.image_size, report.image_crc32), (image.len() as u32, crc32fast::hash(&image)));
+        assert_eq!(received_image(&loader, report.codec), image, "设备收到的字节必须还原成这份 eGON 镜像");
+    }
+
+    /// 设备实际收到的镜像字节：`transfer` 是线路载荷，deflate 时先解压。
+    fn received_image(loader: &UartLoader<FakeLoader>, codec: Codec) -> Vec<u8> {
+        match codec {
+            Codec::Raw => loader.link().transfer.clone(),
+            Codec::Deflate => {
+                let mut decoded = Vec::new();
+                std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(loader.link().transfer.as_slice()), &mut decoded).unwrap();
+                decoded
+            }
+        }
+    }
+
+    #[test]
+    fn write_bootloader_requires_maintenance_capability() {
+        let (fixture, image) = bootloader_fixture();
+        let mut fake = FakeLoader::new();
+        fake.capabilities = CAP_RAW | CAP_PARTITION | (4096 << CAP_DATA_LIMIT_SHIFT);
+        let mut loader = loader_with(fake);
+        loader.hello().unwrap();
+        let (on_progress, _log) = collect_progress();
+        let err = loader.write_bootloader_maintenance(&fixture.package, &image, &on_progress, &no_cancel()).unwrap_err();
+        // 设备侧失败：不得被分类成主机侧拒绝。
+        assert!(!host_rejected_typed(&err), "缺能力是设备侧问题：{err:#}");
+        let err = format!("{err:#}");
+        assert!(err.contains("bootloader 维护写入"), "{err}");
+        assert_eq!(loader.link().count(CMD_MAINTAIN), 0);
+        assert_eq!(loader.link().count(CMD_BEGIN), 0);
+        assert!(!classify_host_rejected(&err), "缺能力是设备侧问题");
+    }
+
+    #[test]
+    fn write_bootloader_rejects_host_side_problems_without_any_frame() {
+        let (fixture, image) = bootloader_fixture();
+        let (on_progress, _log) = collect_progress();
+
+        // eGON 结构非法：主机侧拒绝，一帧都不发。
+        // 包内装的正是这份坏镜像，字节数/SHA-256 都对得上，只有 eGON 校验能挡住它。
+        let mut broken = image.clone();
+        broken[4..12].copy_from_slice(b"NOT-EGON");
+        let broken_package = Fixture::with_bootloader(broken.clone());
+        let mut loader = loader_with(FakeLoader::new());
+        loader.hello().unwrap();
+        let before = loader.link().requests.len();
+        let err = loader
+            .write_bootloader_maintenance(&broken_package.package, &broken, &on_progress, &no_cancel())
+            .unwrap_err();
+        assert!(host_rejected_typed(&err), "必须是主机侧拒绝类型：{err:#}");
+        let text = format!("{err:#}");
+        assert!(text.contains("eGON"), "{text}");
+        assert!(classify_host_rejected(&text), "必须是主机侧拒绝：{text}");
+        assert_eq!(loader.link().requests.len(), before, "主机侧拒绝时不得发命令");
+
+        // 包内 SHA-256 不符：同样是主机侧拒绝。
+        let mut tampered = image.clone();
+        tampered[100] ^= 0xff;
+        let mut loader = loader_with(FakeLoader::new());
+        loader.hello().unwrap();
+        let before = loader.link().requests.len();
+        let err = loader.write_bootloader_maintenance(&fixture.package, &tampered, &on_progress, &no_cancel()).unwrap_err();
+        assert!(host_rejected_typed(&err), "必须是主机侧拒绝类型：{err:#}");
+        let text = format!("{err:#}");
+        assert!(text.contains("SHA-256"), "{text}");
+        assert!(classify_host_rejected(&text));
+        assert_eq!(loader.link().requests.len(), before);
+
+        // 空镜像。
+        let mut loader = loader_with(FakeLoader::new());
+        loader.hello().unwrap();
+        let err = loader.write_bootloader_maintenance(&fixture.package, &[], &on_progress, &no_cancel()).unwrap_err();
+        assert!(host_rejected_typed(&err), "空镜像是主机侧拒绝：{err:#}");
+        assert!(classify_host_rejected(&format!("{err:#}")));
+    }
+
+    /// 上层降级判据：错误链里带 `HostRejected`（`error.chain().any(downcast_ref)`）。
+    fn host_rejected_typed(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| cause.downcast_ref::<HostRejected>().is_some())
+    }
+
+    /// 错误文本探针：`HostRejected` 的 `Display` 会带上「主机侧校验失败」。
+    ///
+    /// 真正的判据是 [`host_rejected_typed`]（上层 `bootloader::classify` 走类型 downcast），
+    /// 这里同时核对文本，保证用户看到的报错也说明了责任方。
+    fn classify_host_rejected(text: &str) -> bool {
+        text.contains("主机侧")
+    }
+
+    /// 设备侧失败（缺 PARTINFO 项、缺标志）必须是普通错误：上层据此降级 FEL。
+    #[test]
+    fn write_bootloader_device_side_problems_stay_plain_errors() {
+        let (fixture, image) = bootloader_fixture();
+        let (on_progress, _log) = collect_progress();
+
+        // 设备分区表没有 bootloader：设备侧问题。
+        let mut fake = FakeLoader::new();
+        fake.partitions.truncate(PARTITION_BOOTLOADER as usize);
+        let mut loader = loader_with(fake);
+        loader.hello().unwrap();
+        let err = loader.write_bootloader_maintenance(&fixture.package, &image, &on_progress, &no_cancel()).unwrap_err();
+        assert!(!host_rejected_typed(&err), "{err:#}");
+        let text = format!("{err:#}");
+        assert!(text.contains("没有 bootloader 分区"), "{text}");
+        assert_eq!(loader.link().count(CMD_MAINTAIN), 0, "没有分区项时不得授权");
+        assert_eq!(loader.link().count(CMD_BEGIN), 0);
+
+        // bootloader 分区缺维护写标志：同样在授权前拒绝。
+        let mut fake = FakeLoader::new();
+        fake.partitions[PARTITION_BOOTLOADER as usize].2 = PARTITION_FLAG_READ | PARTITION_FLAG_BOOT_IMAGE;
+        let mut loader = loader_with(fake);
+        loader.hello().unwrap();
+        let err = loader.write_bootloader_maintenance(&fixture.package, &image, &on_progress, &no_cancel()).unwrap_err();
+        assert!(!host_rejected_typed(&err), "{err:#}");
+        let text = format!("{err:#}");
+        assert!(text.contains("不允许维护写 bootloader"), "{text}");
+        assert_eq!(loader.link().count(CMD_MAINTAIN), 0);
+        assert_eq!(loader.link().count(CMD_BEGIN), 0);
     }
 
     // ─── 擦除 ───
