@@ -3,13 +3,14 @@
 //! USB FEL 只提供「刷 Bootloader」这一条上层入口，S3/S4 完全一致：镜像、地址、容量全部来自
 //! [`F101Package`] 的元数据，调用方无法指定任意 flash 地址。
 //!
-//! 串口加载器见 [`uart`]：按分区写 app/script/kv/littlefs、显式请求时单次 `MAINTAIN` 写 res、
-//! 擦除 kv/littlefs、软件复位与启动标记等待；bootloader 优先 UART 维护写
-//! （[`uart::UartLoader::write_bootloader_maintenance`]），失败再降级 FEL，upgrade 不经 UART 写入。
+//! 串口加载器见 [`uart`]：按分区写 app/script/kv/littlefs，擦除 kv/littlefs、软件复位与启动标记等待；
+//! bootloader 优先 UART 维护写（[`uart::UartLoader::write_bootloader_maintenance`]），失败再降级
+//! FEL，upgrade 不经 UART 写入。res 只有 [`uart::UartLoader::write_partition`] 这一层直接调用时
+//! 才写得进去（单次 `MAINTAIN`），workflow / CLI 的入口都不接受 res。
 //!
-//! 完整 run 对 F101S3/S4 一致：只要求分区读写、只写 app/script。旧 S3 包里的 res 镜像/分区
-//! 仍可解析，但 run 不会写入。Bootloader 更新同样不分型号：先试 UART 维护写，失败（或没有
-//! 可用的串口会话）才枚举 FEL 并写 SPI NOR。
+//! 完整 run 只要求分区读写、只写 app/script。旧 S3 包里的 res 分区仍能解析，但其镜像不加载、
+//! run 也不会写入。Bootloader 更新先试 UART 维护写，失败（或没有可用的串口会话）才枚举 FEL
+//! 并写 SPI NOR。
 //!
 //! 协议参考 xfel v1.4.0（MIT，见 `XFEL-LICENSE`）：USB 帧与 SPI helper 见
 //! [`fel`] / [`spinor`] 模块文档。
@@ -25,6 +26,7 @@ pub mod workflow;
 #[cfg(test)]
 pub(crate) mod mock;
 
+pub use bootloader::BootloaderChannel;
 pub use controller::{ChannelPair, Controller, ControllerLink, ControllerReply, ResetControl};
 pub use fel::{FelDevice, FelProbeError, FelVersion};
 pub use uart::{BootMarkers, Codec, EraseReport, HelloInfo, HostRejected, PartitionInfo, ProtocolVersionError, UartLink, UartLoader, UartTiming, WriteReport};

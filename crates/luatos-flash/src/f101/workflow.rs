@@ -6,8 +6,7 @@
 //! 2. 只有「握手失败（无 Bootloader/超时）」「缺少当前操作所需能力」「分区布局不一致」才更新
 //!    Bootloader，且必须先试 UART 维护写，失败才降级 FEL **只**更新 Bootloader 并读回校验，
 //!    其他分区此时零写入；未授权（`--update-bootloader`）时直接报错，不碰任何硬件；
-//! 3. 随后复位回 UART，重新握手并重新判定，app/script/littlefs/kv 全部走 UART
-//!    （res 只在显式写 res 时使用，完整 run 不写）；
+//! 3. 随后复位回 UART，重新握手并重新判定，app/script/littlefs/kv 全部走 UART；
 //! 4. 不需要更新时不得访问 FEL；协议版本高于 2、端口打开失败等配置/兼容错误直接返回，不降级。
 //!    两条通道都失败时，错误必须点明「设备可能已无法从 NOR 启动，需要按住 FEL 上电」。
 //!
@@ -18,7 +17,7 @@
 //! `BAD_SEQUENCE`（同一会话的 `HELLO` 仍会应答，`PARTINFO` 不行；换新会话号再 `HELLO`
 //! 会被设备忽略，`phase` 不会因此改变），约 2 秒后还会自动启动。因此只要后面还有分区
 //! 要写，就必须丢弃旧会话、重新打开串口、**真正复位**（目标串口 RTS 脉冲/EN 脉冲/断电/人工复位）
-//! 再重新握手（[`Session::reenter_loader`]）；只换会话号清不掉 `COMMITTED`。
+//! 再重新握手（`reenter_loader`）；只换会话号清不掉 `COMMITTED`。
 //! 启动验证则留在最后一次 `COMMIT` 的会话上。
 //! 所有「复位 + 握手」都遵循「先打开串口、再复位（RTS/EN 脉冲）」，避免漏掉复位后的第一轮 `HELLO`。
 //!
@@ -3111,7 +3110,7 @@ mod tests {
         assert_eq!(F101Request::Script { overlay: None }.required_capabilities(), CAP_PARTITION);
     }
 
-    // ─── S3/S4 同一份逻辑：能力足够时不碰 FEL ───
+    // ─── S3/S4 无型号差异：同一份入口策略、更新流程与校验 ───
 
     /// S4 与 S3 完全一致：握手失败时同样可以经 FEL 恢复 Bootloader。
     #[test]
@@ -3132,6 +3131,9 @@ mod tests {
         )
         .expect("S4 握手失败也应当经 FEL 恢复");
         assert_eq!(report.bootloader_update.unwrap().channel, BootloaderChannel::Fel);
+        let state = backend.log.borrow();
+        assert!(state.bootloader_maintenance.is_empty(), "握手失败时没有 UART 会话可写：{:?}", state.events);
+        assert_eq!(state.bootloader_flashes.len(), 1, "只允许经 FEL 写一次 Bootloader");
     }
 
     /// `flash bootloader` 对 S4 同样可用，且给了目标串口时先走 UART。
@@ -3153,6 +3155,9 @@ mod tests {
         )
         .expect("S4 的 flash bootloader 应当可用");
         assert_eq!(report.bootloader_update.unwrap().channel, BootloaderChannel::Uart);
+        let state = backend.log.borrow();
+        assert_eq!(state.bootloader_maintenance.len(), 1);
+        assert!(state.bootloader_flashes.is_empty(), "UART 成功时不得碰 FEL");
     }
 
     /// S4 完整 run 只写 app → script，只要求分区读写（不需要 res 维护写）。
