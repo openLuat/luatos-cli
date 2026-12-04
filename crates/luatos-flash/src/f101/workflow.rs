@@ -43,7 +43,7 @@ use anyhow::{bail, ensure, Context, Result};
 use luatos_soc::{F101Package, SocArchive, F101_RUN_IMAGES};
 use serde::Serialize;
 
-use crate::f101::bootloader::{self, BootloaderChannel, HandshakeState, UpdateReason};
+use crate::f101::bootloader::{self, BootloaderChannel, HandshakeState, UpdateOutcome, UpdateReason};
 use crate::f101::controller::{ChannelPair, Controller, ResetControl, EN_FEL_HOLD, EN_PULSE};
 use crate::f101::fel::{is_retryable, FelSelector};
 use crate::f101::uart::{
@@ -342,7 +342,7 @@ pub struct F101Report {
     pub source_id: Option<String>,
     /// 是否通过 FEL 更新过 Bootloader。
     pub bootloader_updated: bool,
-    /// Bootloader 回读校验是否通过（读回证据，不等于启动证据）。
+    /// Bootloader 回读校验是否通过（只统计经 FEL 的更新；UART 通道见 [`BootloaderUpdateRecord::readback_verified`]）。
     pub bootloader_readback_verified: bool,
     /// Bootloader 更新记录（未更新时为 `null`）。
     pub bootloader_update: Option<BootloaderUpdateRecord>,
@@ -661,7 +661,7 @@ struct PlannedWrite {
 }
 
 /// 硬件前的准备结果：需要的镜像已经读完并通过包内校验。
-pub(crate) struct Plan {
+struct Plan {
     /// `run`/`bootloader_only` 预先读好的 Bootloader 镜像；其他请求在需要 FEL 时才读。
     bootloader: Option<Vec<u8>>,
     writes: Vec<PlannedWrite>,
@@ -980,31 +980,35 @@ pub fn bootloader_only(package: &F101Package, archive: &mut SocArchive, options:
 // ─── 会话状态机 ──────────────────────────────────────────────────────────────
 
 /// 握手结果：`Missing` 才允许更新 Bootloader；协议不兼容在 `handshake` 里直接返回错误。
-pub(crate) enum Handshake {
+enum Handshake {
     Ready(HelloInfo),
     Missing(anyhow::Error),
 }
 
 /// 一次刷机会话：UART 入口、Bootloader 更新与后续写入都挂在它上面。
+///
+/// [`crate::f101::bootloader`] 只借用 `loader` 字段、[`Session::target_port`] 与下面几个
+/// `pub(crate)` 方法；其余状态保持私有，避免更新器绕过入口策略直接操作会话。
 pub(crate) struct Session<'a> {
-    pub(crate) backend: &'a mut dyn FlashBackend,
-    pub(crate) package: &'a F101Package,
-    pub(crate) archive: &'a mut SocArchive,
-    pub(crate) config: &'a F101Config,
-    pub(crate) on_progress: &'a ProgressCallback,
+    backend: &'a mut dyn FlashBackend,
+    package: &'a F101Package,
+    archive: &'a mut SocArchive,
+    config: &'a F101Config,
+    on_progress: &'a ProgressCallback,
     /// 与调用方共享的取消标志（FEL 烧录同样要能取消）。
-    pub(crate) cancel: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     /// 当前操作需要的加载器能力。
-    pub(crate) required: u32,
-    pub(crate) plan: Plan,
-    pub(crate) controller: Option<Box<dyn ResetControl>>,
+    required: u32,
+    plan: Plan,
+    controller: Option<Box<dyn ResetControl>>,
+    /// 当前可用的串口加载器会话（`None` 表示还没有会话可走 UART）。
     pub(crate) loader: Option<Box<dyn LoaderSession>>,
-    pub(crate) hello: Option<HelloInfo>,
-    pub(crate) report: &'a mut F101Report,
+    hello: Option<HelloInfo>,
+    report: &'a mut F101Report,
 }
 
 /// 一次对 FEL 探测的结论。
-pub(crate) enum FelProbe {
+enum FelProbe {
     /// 枚举并握手到了可用设备。
     Present,
     /// 现在没有设备：正常的等待条件。
@@ -1020,11 +1024,7 @@ impl Session<'_> {
             // `flash bootloader` 且没有目标串口：只能走 FEL。
             let image = self.bootloader_image()?;
             let outcome = bootloader::update(self, &UpdateReason::Explicit, &image)?;
-            self.report.bootloader_update = Some(BootloaderUpdateRecord {
-                reason: bootloader::describe(&UpdateReason::Explicit),
-                channel: outcome.channel,
-                readback_verified: outcome.readback_verified,
-            });
+            self.record_bootloader_update(&UpdateReason::Explicit, outcome);
             return Ok(());
         }
         self.connect_uart()?;
@@ -1082,7 +1082,7 @@ impl Session<'_> {
         (self.on_progress)(&FlashProgress::info("F101", percent, message));
     }
 
-    pub(crate) fn open_loader(&mut self) -> Result<Box<dyn LoaderSession>> {
+    fn open_loader(&mut self) -> Result<Box<dyn LoaderSession>> {
         self.backend.open_loader(&self.config.port, &self.config.timing).context("打开 F101 目标串口失败")
     }
 
@@ -1091,7 +1091,7 @@ impl Session<'_> {
     ///
     /// RTS 复位失败必须立即中止：线没接对时继续握手只会等到超时，还可能被误判成
     /// 「没有 Bootloader」而触发 FEL。
-    pub(crate) fn enter_uart_mode(&mut self, loader: &mut dyn LoaderSession) -> Result<()> {
+    fn enter_uart_mode(&mut self, loader: &mut dyn LoaderSession) -> Result<()> {
         if let Some(pulse) = self.config.rts_reset {
             self.emit(0.0, &format!("目标串口 RTS 复位：RTS 拉高 {} ms 触发 RESET，再拉低释放", pulse.as_millis()));
             loader.rts_reset(pulse).context("目标串口 RTS 复位失败：已中止，不再握手也不再写入分区")?;
@@ -1111,7 +1111,7 @@ impl Session<'_> {
     }
 
     /// 在 `uart_timeout` 内反复握手；只有「没有应答」被认为是可恢复的握手失败。
-    pub(crate) fn handshake(&mut self, loader: &mut dyn LoaderSession) -> Result<Handshake> {
+    fn handshake(&mut self, loader: &mut dyn LoaderSession) -> Result<Handshake> {
         let deadline = Instant::now() + self.config.uart_timeout;
         let rts = match self.config.rts_reset {
             Some(pulse) => format!("RTS 仅在复位时拉高 {} ms", pulse.as_millis()),
@@ -1184,11 +1184,7 @@ impl Session<'_> {
         }
         let image = self.bootloader_image()?;
         let outcome = bootloader::update(self, &reason, &image)?;
-        self.report.bootloader_update = Some(BootloaderUpdateRecord {
-            reason: bootloader::describe(&reason),
-            channel: outcome.channel,
-            readback_verified: outcome.readback_verified,
-        });
+        self.record_bootloader_update(&reason, outcome);
         Ok(())
     }
 
@@ -1220,7 +1216,7 @@ impl Session<'_> {
     ///
     /// `drive` 在写下一个分区/擦除之前用它换会话；只更新 Bootloader 之后的回连走
     /// [`Session::reconnect_loader`]，把能力判定留给 `assess`。
-    pub(crate) fn reenter_loader(&mut self) -> Result<()> {
+    fn reenter_loader(&mut self) -> Result<()> {
         self.reconnect_loader()?;
         let info = self.hello.context("尚未与 F101 串口加载器握手")?;
         ensure!(
@@ -1232,8 +1228,22 @@ impl Session<'_> {
         Ok(())
     }
 
+    /// 记录本次 Bootloader 更新的通道与证据。
+    fn record_bootloader_update(&mut self, reason: &UpdateReason, outcome: UpdateOutcome) {
+        self.report.bootloader_update = Some(BootloaderUpdateRecord {
+            reason: bootloader::describe(reason),
+            channel: outcome.channel,
+            readback_verified: outcome.readback_verified,
+        });
+    }
+
+    /// 目标串口（`bootloader` 判断「能不能回连核对」时只读这一项）。
+    pub(crate) fn target_port(&self) -> &str {
+        &self.config.port
+    }
+
     /// 采用已握手的加载器：切速并记录证据。
-    pub(crate) fn adopt_loader(&mut self, mut loader: Box<dyn LoaderSession>, info: HelloInfo) -> Result<()> {
+    fn adopt_loader(&mut self, mut loader: Box<dyn LoaderSession>, info: HelloInfo) -> Result<()> {
         loader.select_baud(self.config.baud).context("切换 F101 串口速率失败")?;
         self.emit(
             0.0,
@@ -1249,7 +1259,7 @@ impl Session<'_> {
     }
 
     /// 需要时才读 Bootloader 镜像（`run`/`bootloader_only` 已在硬件前读好）。
-    pub(crate) fn bootloader_image(&mut self) -> Result<Vec<u8>> {
+    fn bootloader_image(&mut self) -> Result<Vec<u8>> {
         if let Some(image) = self.plan.bootloader.take() {
             return Ok(image);
         }
@@ -1335,7 +1345,7 @@ impl Session<'_> {
         // FEL 触点会短路 NOR 片选，必须松开后才能继续用 UART/NOR。
         self.release_controller()?;
         if manual {
-            // 配置了 RTS 复位就别再要求人工复位：接下来 reenter_loader 会在同一个串口上自动脉冲 RTS。
+            // 配置了 RTS 复位就别再要求人工复位：接下来 reconnect_loader 会在同一个串口上自动脉冲 RTS（只回连，不做能力门禁）。
             if self.config.rts_reset.is_some() {
                 self.emit(0.0, "Bootloader 已通过 FEL 更新：接下来由目标串口 RTS 复位回到 Bootloader UART（无需人工复位）");
             } else {
@@ -1349,7 +1359,7 @@ impl Session<'_> {
     ///
     /// 探测错误的分类与自动路径一致：可重试（枚举/打开/权限/占用/握手）在窗口内继续轮询，
     /// 超时把最后一次错误带出来；fatal（多设备/选择器未命中）立即冒泡。
-    pub(crate) fn wait_manual_fel(&mut self, selector: Option<&str>) -> Result<()> {
+    fn wait_manual_fel(&mut self, selector: Option<&str>) -> Result<()> {
         let deadline = Instant::now() + self.config.fel_timeout;
         let mut last_error: Option<anyhow::Error> = None;
         loop {
@@ -1386,7 +1396,7 @@ impl Session<'_> {
     }
 
     /// 探测一次 FEL：fatal 直接返回 `Err`，可重试失败折成 [`FelProbe::NotReady`]。
-    pub(crate) fn probe_fel(&mut self, selector: Option<&str>) -> Result<FelProbe> {
+    fn probe_fel(&mut self, selector: Option<&str>) -> Result<FelProbe> {
         match self.backend.fel_present(selector) {
             Ok(true) => Ok(FelProbe::Present),
             Ok(false) => Ok(FelProbe::Missing),
@@ -1396,7 +1406,7 @@ impl Session<'_> {
     }
 
     /// 显式中途清理控制器（FEL 之后、UART 握手之前必须松开 FEL）。
-    pub(crate) fn release_controller(&mut self) -> Result<()> {
+    fn release_controller(&mut self) -> Result<()> {
         let Some(controller) = self.controller.as_deref_mut() else {
             return Ok(());
         };
@@ -2598,6 +2608,21 @@ mod tests {
         let state = backend.log.borrow();
         assert_eq!(state.bootloader_flashes.len(), 1);
         assert!(state.events.iter().any(|event| event == "ctl:4:on"), "必须走控制器进入 FEL：{:?}", state.events);
+        // FEL 触点会短路 NOR 片选：写完必须松开，而且必须早于回连时重新打开串口。
+        let flash = event_position(&state.events, "fel-flash");
+        let tail = &state.events[flash..];
+        let release = tail
+            .iter()
+            .position(|event| event == "ctl:4:off")
+            .map(|offset| flash + offset)
+            .expect("FEL 写完必须松开 FEL 触点");
+        let reopen = tail
+            .iter()
+            .position(|event| event.starts_with("open@"))
+            .map(|offset| flash + offset)
+            .expect("FEL 之后必须重新打开串口回连");
+        assert!(release > flash, "松开 FEL 必须在写入之后：{:?}", state.events);
+        assert!(release < reopen, "松开 FEL 必须在回连打开串口之前：{:?}", state.events);
         assert_eq!(report.bootloader_update.unwrap().channel, BootloaderChannel::Fel);
     }
 
@@ -2904,7 +2929,8 @@ mod tests {
         let reconnect = state.events.iter().position(|event| event == "open@2").expect("FEL 之后重连");
         assert!(fel_flash < reconnect, "FEL 完成之后才重新打开串口：{:?}", state.events);
 
-        // 控制器：FEL 设备已在位，不得再执行进入序列；写完必须松开 FEL 并 EN 复位回 UART。
+        // 控制器：FEL 设备已在位，不得再执行进入序列；写完由控制器 EN 复位回 UART（触点释放另见
+        // uart_failure_enters_fel_mode_when_no_device_present）。
         assert!(!state.events.iter().any(|event| event == "ctl:4:on"), "FEL 已在位时不得再进入 FEL 模式：{:?}", state.events);
         let last_en = state.events.iter().rposition(|event| event == "ctl:3:on").expect("FEL 之后必须 EN 复位回 UART");
         assert!(last_en > fel_flash, "FEL 完成之后才 EN 复位回 UART：{:?}", state.events);
@@ -3044,6 +3070,7 @@ mod tests {
         assert_eq!(state.bootloader_maintenance.len(), 1, "先尝试 UART 维护写");
         assert!(state.bootloader_flashes.is_empty(), "UART 成功时不得碰 FEL");
         assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert_eq!(state.loader_opens, 3, "低能力会话 + 维护写后回连 + app COMMIT 后重连");
     }
 
     /// S3/S4 完整 run 一致：只有分区读写也能成功，且完全不碰 FEL。

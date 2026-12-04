@@ -186,7 +186,7 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
     session
         .flash_bootloader_via_fel(image)
         .map_err(|error| error.context(both_channels_failed_note(uart_attempted, uart_write_failed)))?;
-    if session.config.port.is_empty() {
+    if session.target_port().is_empty() {
         // 没有目标串口：无法回连核对，FEL 的整包读回 SHA-256 就是唯一证据。
         return Ok(UpdateOutcome {
             channel: BootloaderChannel::Fel,
