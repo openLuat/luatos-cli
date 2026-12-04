@@ -76,6 +76,8 @@ pub const PROMPT_FEL_MANUAL_ENTER: &str = "无控制器：请按住 FEL 触点�
 pub const PROMPT_FEL_MANUAL_RELEASE: &str = "已检测到 F101 FEL 设备（1F3A:EFE8）：请松开 FEL 触点，本工具复查设备仍在后继续";
 /// FEL 更新完成后（未配置 RTS 复位时）要求人工复位回 UART 的提示。
 pub const PROMPT_FEL_MANUAL_RESET: &str = "Bootloader 已通过 FEL 更新：请再次手动 EN 复位或断电重新上电，回到 Bootloader UART；本程序会继续握手";
+/// 省略目标串口时 FEL 更新完成的提示：本次不会回连握手，别要求用户回 Bootloader UART。
+pub const PROMPT_FEL_NO_TARGET_PORT: &str = "Bootloader 已通过 FEL 更新：本次没有目标串口，不会回连握手核对；如需验证请手动 EN 复位或断电重新上电启动应用";
 /// 无 RESET 能力、未配置 RTS 且没有控制器时，等待启动标记前的提示。
 pub const PROMPT_BOOT_MANUAL_RESET: &str =
     "加载器不支持软件复位且没有控制器：请手动 EN 复位或断电重新上电，本工具等待启动行（F101_CSDK_BOOT/F101_BOOT）与就绪标记（F101_CSDK_READY/F101_UART_READY）";
@@ -88,8 +90,14 @@ const PARTINFO_FAILURE: &str = "读取 F101 加载器 PARTINFO 失败：这是�
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(50);
 /// 人工进入 FEL 时的枚举轮询间隔。
 const MANUAL_FEL_POLL: Duration = Duration::from_millis(250);
-/// 人工松开 FEL 后的复查等待：给手指离开触点的时间。
-const MANUAL_FEL_RELEASE_SETTLE: Duration = Duration::from_millis(800);
+/// 人工松开 FEL 后、访问 SPI NOR 前的稳定等待。
+///
+/// FEL 触点按住时会**短路 NOR 片选**，松手不够快就会把 JEDEC ID 读成 `0x000000`（真机实测：
+/// 800 ms 时前三次全失败）。USB 枚举反映不出按键是否松开（松开后 `1F3A:EFE8` 依然在），
+/// 只能靠时间窗，所以给人工松手留 3 秒。
+///
+/// 单元测试用 1 ms：夹具里的「松手」是瞬时的，套件不该为人工动作多花 3 秒。
+const MANUAL_FEL_RELEASE_SETTLE: Duration = if cfg!(test) { Duration::from_millis(1) } else { Duration::from_millis(3000) };
 
 // ─── 选项与校验 ──────────────────────────────────────────────────────────────
 
@@ -1385,8 +1393,11 @@ impl Session<'_> {
         // FEL 触点会短路 NOR 片选，必须松开后才能继续用 UART/NOR。
         self.release_controller()?;
         if manual {
-            // 配置了 RTS 复位就别再要求人工复位：接下来 reconnect_loader 会在同一个串口上自动脉冲 RTS（只回连，不做能力门禁）。
-            if self.config.rts_reset.is_some() {
+            // 没有目标串口时 update() 直接返回、不会回连握手：要求「复位回 Bootloader UART」是假的。
+            if self.target_port().is_empty() {
+                self.emit(0.0, PROMPT_FEL_NO_TARGET_PORT);
+            } else if self.config.rts_reset.is_some() {
+                // 配置了 RTS 复位就别再要求人工复位：接下来 reconnect_loader 会在同一个串口上自动脉冲 RTS（只回连，不做能力门禁）。
                 self.emit(0.0, "Bootloader 已通过 FEL 更新：接下来由目标串口 RTS 复位回到 Bootloader UART（无需人工复位）");
             } else {
                 self.emit(0.0, PROMPT_FEL_MANUAL_RESET);
@@ -1407,6 +1418,10 @@ impl Session<'_> {
             match self.probe_fel(selector)? {
                 FelProbe::Present => {
                     self.emit(0.0, PROMPT_FEL_MANUAL_RELEASE);
+                    self.emit(
+                        0.0,
+                        &format!("正在等待 NOR 恢复（FEL 会短路 NOR 片选）：{} ms 后再访问 SPI NOR", MANUAL_FEL_RELEASE_SETTLE.as_millis()),
+                    );
                     sleep_with_cancel(MANUAL_FEL_RELEASE_SETTLE, &self.cancel);
                     match self.probe_fel(selector)? {
                         FelProbe::Present => return Ok(()),
@@ -3636,9 +3651,68 @@ mod tests {
         for prompt in [PROMPT_UART_NO_CONTROLLER, PROMPT_FEL_MANUAL_ENTER, PROMPT_FEL_MANUAL_RELEASE, PROMPT_FEL_MANUAL_RESET] {
             assert!(messages.iter().any(|message| message == prompt), "缺少提示 {prompt}：{messages:?}");
         }
+        // 松手提示之后必须说明这几秒在等 NOR 恢复（FEL 会短路 NOR 片选）。
+        let release = messages.iter().position(|message| message == PROMPT_FEL_MANUAL_RELEASE).expect("松手提示");
+        let waiting = messages
+            .iter()
+            .position(|message| message.contains("正在等待 NOR 恢复"))
+            .expect("松手之后要说明正在等 NOR 恢复");
+        assert!(waiting > release, "等待提示必须在松手提示之后：{messages:?}");
         assert_eq!(report.fel.expect("人工进入 FEL").entered_by, "manual");
         assert!(backend.log.borrow().controller_frames.is_empty(), "没有控制器就不得发控制器帧");
         assert_eq!(partitions(&backend.log.borrow()), vec!["app", "script"]);
+    }
+
+    /// 省略 `--port` 的人工 FEL：不会再握手，所以不得要求用户复位回 Bootloader UART。
+    #[test]
+    fn manual_fel_without_port_does_not_ask_to_return_to_uart() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        // 人工：先没设备，按住 FEL 后枚举到（松手前/后各一次复查）。
+        backend.log.borrow_mut().probe_default = ProbeOutcome::Missing;
+        backend.log.borrow_mut().probes = VecDeque::from([ProbeOutcome::Missing, ProbeOutcome::Present, ProbeOutcome::Present]);
+        let (progress, log) = progress_log();
+        let cancel = backend.cancel();
+        let options = F101Options {
+            port: String::new(),
+            ..options(None)
+        };
+        let report = execute(
+            &mut backend,
+            F101Request::BootloaderOnly,
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("人工 FEL 只刷 Bootloader 应当成功");
+
+        assert!(
+            MANUAL_FEL_RELEASE_SETTLE <= Duration::from_millis(10),
+            "单元测试不得真等人工松手的 3 秒：{MANUAL_FEL_RELEASE_SETTLE:?}"
+        );
+        let messages = messages(&log);
+        assert!(messages.iter().any(|message| message == PROMPT_FEL_MANUAL_RELEASE), "必须提示松开 FEL 触点：{messages:?}");
+        assert!(
+            messages.iter().any(|message| message.contains("正在等待 NOR 恢复")),
+            "松手后要说明正在等 NOR 恢复：{messages:?}"
+        );
+        assert!(
+            messages.iter().any(|message| message == PROMPT_FEL_NO_TARGET_PORT),
+            "没有目标串口时要如实说明不会回连：{messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|message| message.contains("回到 Bootloader UART")),
+            "没有目标串口就不能要求复位回 UART：{messages:?}"
+        );
+        assert!(!messages.iter().any(|message| message == PROMPT_FEL_MANUAL_RESET), "{messages:?}");
+
+        let update = report.bootloader_update.expect("必须记录更新通道");
+        assert_eq!(update.channel, BootloaderChannel::Fel);
+        assert_eq!(report.fel.expect("FEL 证据").entered_by, "manual");
+        assert_eq!(backend.log.borrow().bootloader_flashes.len(), 1);
     }
 
     /// 人工进入 FEL 超时：错误里要点明 1F3A:EFE8 和 PD5 不参与。
