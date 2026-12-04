@@ -2637,7 +2637,8 @@ mod tests {
             F101Request::BootloaderOnly,
             &fixture.package,
             &mut archive,
-            &authorized_options(Some("COM15")),
+            // 显式 `flash bootloader` 自带授权：不带 --update-bootloader 也必须能走 UART。
+            &options(Some("COM15")),
             &progress,
             Arc::clone(&cancel),
         )

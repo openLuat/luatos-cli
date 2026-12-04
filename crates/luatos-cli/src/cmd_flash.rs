@@ -237,7 +237,7 @@ pub(crate) fn f101_emit_report(format: &OutputFormat, command: &str, result: &st
             match &report.bootloader_update {
                 Some(update) => {
                     println!(
-                        "  Bootloader: 经{}更新（原因：{}，读回校验{}）",
+                        "  Bootloader: 经 {} 更新（{}，读回校验{}）",
                         match update.channel {
                             BootloaderChannel::Uart => "UART 维护写",
                             BootloaderChannel::Fel => "USB FEL",
@@ -405,6 +405,11 @@ fn f101_flash_script_data(
 pub fn cmd_flash_bootloader(soc: &str, port: Option<&str>, step: u8, format: &OutputFormat, reset: &ResetArgs) -> anyhow::Result<()> {
     let command = "flash.bootloader";
     // 参数校验先于读包：RTS 与控制器互斥、通道/速率/FEL 选择器的错误都在碰硬件之前报出。
+    //
+    // 有 `--port` 时用 `validate()`（要求目标串口非空），省略时才用 `validate_bootloader_only()`
+    // （允许空端口）。这个不一致是有意的：给了空的 `--port ""` 就是写错了参数，报「未指定
+    // F101 目标串口」比静默丢掉这条口、悄悄改走 FEL 更安全；库那边仍保留允许空端口的语义，
+    // 给 `validate_bootloader_only` 加豁免时不要以为 CLI 也会接受空端口。
     let options = match port {
         Some(port) => {
             log::info!("F101 bootloader：先在 {port} 上尝试 UART 维护写，失败降级 FEL");
@@ -1137,7 +1142,7 @@ pub fn cmd_flash_raw(
     let family = info.family();
     anyhow::ensure!(
         family != ChipFamily::F101,
-        "F101 暂不支持 flash raw：Bootloader 请用 'flash bootloader'（USB FEL），其余分区请用 flash run/script/flash-fs"
+        "F101 暂不支持 flash raw：Bootloader 请用 'flash bootloader'（先 UART 维护写，失败降级 USB FEL），其余分区请用 flash run/script/flash-fs"
     );
     // 芯片族 → raw 协议只走 from_family 一处；受保护区间按协议区分，避免两个 match 各自维护一份分发表。
     let chip = RawChip::from_family(family).with_context(|| {
@@ -2064,6 +2069,21 @@ mod tests {
         let error = format!("{error:#}");
         assert!(error.contains("不能同时"), "RTS 与控制器互斥由选项校验拦截：{error}");
         assert!(!error.contains("不支持 --rts-reset"), "不得再拒绝 RTS：{error}");
+    }
+
+    /// 省略 `--port`（只走 USB FEL）同样先校验参数：互斥组合在读 .soc 之前报出。
+    #[test]
+    fn f101_bootloader_without_port_validates_options_first() {
+        let both = ResetArgs {
+            rts_reset: true,
+            control_port: Some("COM15".to_string()),
+            ..ResetArgs::default()
+        };
+        let error = cmd_flash_bootloader("PR_TEST_NO_SOC_FILE.soc", None, 10, &OutputFormat::Text, &both).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("不能同时"), "无 --port 时 RTS 与控制器互斥仍需拦截：{error}");
+        assert!(error.contains("F101 Bootloader 参数校验失败"), "省略 --port 时也必须在读 .soc 之前校验参数：{error}");
+        assert!(!error.contains("Cannot open .soc"), "不得先读 .soc 文件：{error}");
     }
 
     /// F101 明确不支持的入口必须直接 bail，且不能落入 legacy 脚本/分区路径。
