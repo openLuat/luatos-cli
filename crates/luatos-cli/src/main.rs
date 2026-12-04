@@ -266,14 +266,14 @@ enum FlashCommands {
         #[command(flatten)]
         reset: reset_args::ResetArgs,
     },
-    /// 只更新 Bootloader（F101：单次 USB FEL，不打开目标 UART）
+    /// 只更新 Bootloader（F101：给了 --port 就先走 UART 维护写，失败降级 FEL；省略则只走 USB FEL）
     ///
     /// 例：luatos-cli flash bootloader --soc LuatOS-SoC_V1001_F101S3_101.soc --control-port COM15
     Bootloader {
         /// Path to .soc file
         #[arg(long)]
         soc: String,
-        /// 目标串口（F101 的 bootloader 只走 USB FEL，可省略；给出也不会被打开）
+        /// 目标串口（给出则先尝试 UART 维护写，失败降级 FEL；省略则只走 USB FEL）
         #[arg(long)]
         port: Option<String>,
         #[command(flatten)]
@@ -1166,7 +1166,7 @@ mod tests {
         action
     }
 
-    /// `flash bootloader` 必须允许省略 `--port`（F101 只走 USB FEL），默认通道 3/4、选择器 auto。
+    /// `flash bootloader` 必须允许省略 `--port`（省略时只走 USB FEL），默认通道 3/4、选择器 auto。
     #[test]
     fn flash_bootloader_allows_omitting_target_port() {
         let action = parse_flash(&["bootloader", "--soc", "f101.soc"]);
@@ -1181,7 +1181,7 @@ mod tests {
         assert!(reset.control_port.is_none());
         assert!(!reset.rts_reset);
 
-        // 显式给出 --port 也能解析，但不会被打开。
+        // 显式给出 --port 也能解析：F101 会先在这条口上试 UART 维护写，失败再降级 FEL。
         let action = parse_flash(&["bootloader", "--soc", "f101.soc", "--port", "COM36", "--control-port", "COM15"]);
         let FlashCommands::Bootloader { port, reset, .. } = action else {
             panic!("未解析到 flash bootloader");

@@ -1,5 +1,5 @@
 use anyhow::Context;
-use luatos_flash::f101::{F101Options, F101Report, ResetSource};
+use luatos_flash::f101::{BootloaderChannel, F101Options, F101Report, ResetSource};
 use luatos_soc::{ChipFamily, F101Package, SocArchive};
 
 use crate::{
@@ -149,16 +149,6 @@ fn family_flash_supported(family: ChipFamily) -> bool {
 
 // ─── F101（先 UART、必要时 FEL 修 Bootloader，全部编排在 luatos_flash::f101::workflow） ───
 
-/// `flash bootloader` 只走 USB FEL：RTS 只能把目标复位到 Bootloader UART，进不了 FEL，
-/// 因此在打开任何硬件之前拒绝。普通刷机/分区操作支持 RTS，不走这里。
-fn f101_bootloader_reject_rts_reset(reset: &ResetArgs) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !reset.rts_reset,
-        "F101 flash bootloader 不支持 --rts-reset：RTS 只能把目标复位到 Bootloader UART，无法进入 FEL；bootloader 更新只走 USB FEL"
-    );
-    Ok(())
-}
-
 /// F101 硬件前校验：选项（端口/速率/通道/FEL 选择器/RTS 脉宽）先校验，再打开 .soc 并加载固件包。
 ///
 /// 顺序固定为「参数 → 包 → 硬件」，任何配置或包错误都在打开串口之前报出。
@@ -242,14 +232,23 @@ pub(crate) fn f101_emit_report(format: &OutputFormat, command: &str, result: &st
                     if fel.readback_verified { "通过" } else { "未确认" }
                 );
             }
-            println!(
-                "  Bootloader: {}",
-                if report.bootloader_updated {
-                    "经 FEL 更新并读回校验"
-                } else {
-                    "未改动（UART 能力足够）"
+            // Bootloader 有两个通道：以 update 记录为准，旧的 bootloader_updated 只覆盖 FEL，
+            // 单看它会把 UART 维护写的成功误报成「未改动」。
+            match &report.bootloader_update {
+                Some(update) => {
+                    println!(
+                        "  Bootloader: 经{}更新（原因：{}，读回校验{}）",
+                        match update.channel {
+                            BootloaderChannel::Uart => "UART 维护写",
+                            BootloaderChannel::Fel => "USB FEL",
+                        },
+                        update.reason,
+                        if update.readback_verified { "通过" } else { "未确认" }
+                    );
                 }
-            );
+                // 未改动只有一种来源：握手成功且加载器能力、分区布局都与固件包一致。
+                None => println!("  Bootloader: 未改动（加载器能力与分区布局均与固件包一致，无需更新）"),
+            }
             for write in &report.writes {
                 println!(
                     "  写入:     {} {} 字节 crc32=0x{:08X}（{}, {}, 读回{}）",
@@ -401,22 +400,31 @@ fn f101_flash_script_data(
     Ok(())
 }
 
-/// F101 只更新 Bootloader：单次 USB FEL（`workflow::bootloader_only`），不打开目标 UART。
+/// F101 只更新 Bootloader：给了 `--port` 就先走 UART 维护写，失败降级 FEL；
+/// 省略 `--port` 时只能走 USB FEL。
 pub fn cmd_flash_bootloader(soc: &str, port: Option<&str>, step: u8, format: &OutputFormat, reset: &ResetArgs) -> anyhow::Result<()> {
     let command = "flash.bootloader";
-    f101_bootloader_reject_rts_reset(reset)?;
+    // 参数校验先于读包：RTS 与控制器互斥、通道/速率/FEL 选择器的错误都在碰硬件之前报出。
+    let options = match port {
+        Some(port) => {
+            log::info!("F101 bootloader：先在 {port} 上尝试 UART 维护写，失败降级 FEL");
+            let options = reset.f101_options(port);
+            options.validate().context("F101 参数校验失败")?;
+            options
+        }
+        None => {
+            log::info!("F101 bootloader：未给 --port，只走 USB FEL");
+            let options = reset.f101_bootloader_options();
+            options.validate_bootloader_only().context("F101 Bootloader 参数校验失败")?;
+            options
+        }
+    };
     let info = luatos_soc::read_soc_info(soc)?;
     anyhow::ensure!(
         info.family() == ChipFamily::F101,
         "flash bootloader 目前只支持 F101（当前芯片: {}）；其他芯片请使用 flash run",
         info.chip.chip_type
     );
-    if let Some(port) = port.filter(|value| !value.trim().is_empty()) {
-        log::info!("F101 bootloader 只走 USB FEL，--port {port} 不会被打开");
-    }
-    // Bootloader 只走 FEL：允许省略目标 UART。
-    let options = reset.f101_bootloader_options();
-    options.validate_bootloader_only().context("F101 Bootloader 参数校验失败")?;
     let mut archive = SocArchive::open(soc).context("打开 F101 .soc 失败")?;
     let package = F101Package::load(&mut archive).context("加载 F101 固件包失败")?;
     package.require_image("bootloader").context("F101 固件包缺少 bootloader 镜像")?;
@@ -2044,17 +2052,18 @@ mod tests {
         assert!(!error.contains("--rts-reset"), "RTS 不应再被参数校验拒绝：{error}");
     }
 
-    /// flash bootloader 只走 USB FEL：RTS 进不了 FEL，必须在读包/开串口之前明确拒绝。
+    /// `flash bootloader` 现在先走 UART：RTS 复位不再被拒绝，参数错误仍在读包之前报出。
     #[test]
-    fn f101_bootloader_rejects_rts_reset_before_hardware() {
-        let rts = ResetArgs {
+    fn f101_bootloader_accepts_rts_reset_and_validates_options_first() {
+        let both = ResetArgs {
             rts_reset: true,
+            control_port: Some("COM15".to_string()),
             ..ResetArgs::default()
         };
-        // 不存在的 .soc：能报出 RTS 拒绝即证明拒绝发生在读包与硬件访问之前。
-        let error = cmd_flash_bootloader("PR_TEST_NO_SOC_FILE.soc", None, 10, &OutputFormat::Text, &rts).unwrap_err();
+        let error = cmd_flash_bootloader("PR_TEST_NO_SOC_FILE.soc", Some("COM36"), 10, &OutputFormat::Text, &both).unwrap_err();
         let error = format!("{error:#}");
-        assert!(error.contains("flash bootloader 不支持 --rts-reset"), "{error}");
+        assert!(error.contains("不能同时"), "RTS 与控制器互斥由选项校验拦截：{error}");
+        assert!(!error.contains("不支持 --rts-reset"), "不得再拒绝 RTS：{error}");
     }
 
     /// F101 明确不支持的入口必须直接 bail，且不能落入 legacy 脚本/分区路径。

@@ -14,6 +14,7 @@ pub const F101_FEL_DEVICE_AUTO: &str = "auto";
 /// 窗口覆盖启动等待，因此 F101 不使用 `--boot-wait-ms`。
 /// `--control-port`/`--en-channel`/`--fel-channel`/`--fel-device` 仍供外部光耦控制器
 /// 自动 EN 复位/进入 FEL；RTS 与控制器互斥（只选一种复位方式），DTR 不参与 F101 复位。
+/// `--update-bootloader` 授权 F101 在检测到需要时更新 Bootloader（先 UART 维护写，失败降级 FEL）。
 /// 其余芯片族忽略这些 F101 字段，行为保持不变。
 #[derive(Args, Debug, Clone)]
 pub struct ResetArgs {
@@ -44,6 +45,10 @@ pub struct ResetArgs {
     /// F101: FEL 的 USB 选择器，`auto` 或 `bus:port`（如 1:2-4-2）
     #[arg(long, default_value = F101_FEL_DEVICE_AUTO)]
     pub fel_device: String,
+
+    /// F101: 授权在检测到需要时更新 Bootloader（先 UART 维护写，失败降级 FEL）
+    #[arg(long)]
+    pub update_bootloader: bool,
 }
 
 impl Default for ResetArgs {
@@ -57,6 +62,7 @@ impl Default for ResetArgs {
             en_channel: DEFAULT_EN_CHANNEL,
             fel_channel: DEFAULT_FEL_CHANNEL,
             fel_device: F101_FEL_DEVICE_AUTO.to_string(),
+            update_bootloader: false,
         }
     }
 }
@@ -75,12 +81,13 @@ impl ResetArgs {
             en_channel: self.en_channel,
             fel_channel: self.fel_channel,
             fel_device: Some(self.fel_device.clone()),
+            update_bootloader: self.update_bootloader,
             ..F101Options::default()
         }
     }
 
-    /// `flash bootloader` 只走 USB FEL，不需要目标 UART；RTS 进不了 FEL，由 CLI 在
-    /// 打开任何硬件前明确拒绝。
+    /// `flash bootloader` 省略目标串口时只走 USB FEL：目标 UART 留空，由
+    /// `bootloader_only` 的「允许没有目标串口」校验放行。
     pub fn f101_bootloader_options(&self) -> F101Options {
         self.f101_options("")
     }
@@ -207,6 +214,18 @@ mod tests {
         assert_eq!(cmd.reset.f101_bootloader_options().rts_reset, None);
     }
 
+    /// `--update-bootloader` 默认关闭，开启后原样进入 F101Options。
+    #[test]
+    fn f101_update_bootloader_flag_reaches_options() {
+        let cmd = parse(&[]).unwrap();
+        assert!(!cmd.reset.update_bootloader);
+        assert!(!cmd.reset.f101_options("COM36").update_bootloader);
+
+        let cmd = parse(&["--update-bootloader"]).unwrap();
+        assert!(cmd.reset.update_bootloader);
+        assert!(cmd.reset.f101_options("COM36").update_bootloader);
+    }
+
     /// RTS 与控制器互斥：CLI 映射必须把两个参数送到底层 guard（不碰硬件）。
     #[test]
     fn f101_rts_and_controller_are_rejected_before_hardware() {
@@ -236,7 +255,7 @@ mod tests {
         assert!(parse(&["--fel-channel", "-1"]).is_err());
     }
 
-    /// bootloader 模式不需要目标串口。
+    /// 省略目标串口时（只走 USB FEL）仍然是合法选项。
     #[test]
     fn f101_bootloader_options_have_no_target_port() {
         let cmd = parse(&["--control-port", "COM15"]).unwrap();
