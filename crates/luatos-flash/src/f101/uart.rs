@@ -113,7 +113,7 @@ pub const PARTITION_LITTLEFS: u32 = 3;
 pub const PARTITION_BOOTLOADER: u32 = 4;
 /// 分区 ID：upgrade（只读，本工具不通过 UART 写入）。
 pub const PARTITION_UPGRADE: u32 = 5;
-/// 分区 ID：res（协议层的单次维护写；101 布局已把该区间改为保留区 `reserved`，CLI 不再写）。
+/// 分区 ID：res（协议层的单次维护写；现行六段 101 布局没有对应分区条目，只有旧包才有，CLI 不写）。
 pub const PARTITION_RES: u32 = 6;
 
 /// PARTINFO flags bit0：允许普通 BEGIN/COMMIT 写入。
