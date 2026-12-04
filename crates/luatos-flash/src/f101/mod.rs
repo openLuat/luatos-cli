@@ -14,6 +14,7 @@
 //! 协议参考 xfel v1.4.0（MIT，见 `XFEL-LICENSE`）：USB 帧与 SPI helper 见
 //! [`fel`] / [`spinor`] 模块文档。
 
+pub mod bootloader;
 pub mod controller;
 pub mod fel;
 pub(crate) mod payload;

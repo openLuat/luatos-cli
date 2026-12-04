@@ -1415,7 +1415,7 @@ impl Session<'_> {
 // ─── 辅助 ────────────────────────────────────────────────────────────────────
 
 /// 缺少的能力，用于错误信息（顺序固定）。
-fn missing_capabilities(info: &HelloInfo, required: u32) -> Vec<&'static str> {
+pub(crate) fn missing_capabilities(info: &HelloInfo, required: u32) -> Vec<&'static str> {
     let mut missing = Vec::new();
     if required & CAP_PARTITION != 0 && !info.supports(CAP_PARTITION) {
         missing.push("分区读写");
