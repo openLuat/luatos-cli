@@ -25,7 +25,8 @@ pub struct LayoutDiff {
     pub name: String,
     /// 包内期望的 (offset, size)。
     pub expected: (u32, u32),
-    /// 设备上报的 (offset, size)；`None` 表示 `PARTINFO` 里没有这一项。
+    /// 设备上报的 (offset, size)；`None` 表示 `PARTINFO` 里没有这一项，
+    /// 或包内分区名不在协议映射表里（如旧包的 `reserved`），设备无从报告。
     pub actual: Option<(u32, u32)>,
 }
 
@@ -85,6 +86,8 @@ pub fn diff_layout(package: &F101Package, entries: &[PartitionInfo]) -> Vec<Layo
 }
 
 /// 判定是否需要更新 Bootloader；`None` 表示不需要。
+///
+/// 能力检查先于几何比对：加载器缺能力时 `PARTINFO` 不可信（调用方可能按空表处理）。
 pub fn assess(package: &F101Package, state: HandshakeState<'_>, required: u32) -> Option<UpdateReason> {
     match state {
         HandshakeState::Missing => Some(UpdateReason::NoLoader),
@@ -196,6 +199,7 @@ mod tests {
         entries[kv] = entry(0xE7_0000, 0x1_0000);
         let info = hello(CAP_PARTITION);
         let reason = assess(&package, HandshakeState::Ready { hello: &info, partinfo: &entries }, CAP_PARTITION).expect("应当需要更新");
+        let text = describe(&reason);
         match reason {
             UpdateReason::LayoutMismatch(diffs) => {
                 assert_eq!(diffs.len(), 1);
@@ -205,16 +209,23 @@ mod tests {
             }
             other => panic!("期望 LayoutMismatch，实际 {other:?}"),
         }
+        assert!(text.contains("kv 设备 0xE70000+0x10000 / 包 0xFF0000+0x10000"), "{text}");
     }
 
     #[test]
     fn missing_entry_and_short_partinfo_are_mismatches() {
         let Some(package) = package_or_skip() else { return };
         let info = hello(CAP_PARTITION);
-        // PARTINFO 只有 3 项：包内后续分区全部缺项。
-        let short = vec![entry(0, 0); 3];
+        let mut short = entries_from(&package);
+        short.truncate(3); // 只保留 app/script/kv：包内后续分区全部缺项
         let reason = assess(&package, HandshakeState::Ready { hello: &info, partinfo: &short }, CAP_PARTITION).expect("应当需要更新");
-        assert!(matches!(reason, UpdateReason::LayoutMismatch(ref diffs) if diffs.iter().any(|diff| diff.actual.is_none())));
+        match reason {
+            UpdateReason::LayoutMismatch(diffs) => {
+                assert!(!diffs.is_empty());
+                assert!(diffs.iter().all(|diff| diff.actual.is_none()), "缺项时 actual 必须是 None：{diffs:?}");
+            }
+            other => panic!("期望 LayoutMismatch，实际 {other:?}"),
+        }
     }
 
     #[test]
@@ -229,10 +240,15 @@ mod tests {
     #[test]
     fn missing_capabilities_take_priority_over_layout() {
         let Some(package) = package_or_skip() else { return };
-        let entries = entries_from(&package);
+        // 几何**也**不一致：能力不足必须优先于它。
+        let mut entries = entries_from(&package);
+        entries[partition_id("kv").unwrap() as usize] = entry(0xE7_0000, 0x1_0000);
         let info = hello(0);
         let reason = assess(&package, HandshakeState::Ready { hello: &info, partinfo: &entries }, CAP_PARTITION).expect("应当需要更新");
-        assert!(matches!(reason, UpdateReason::MissingCapabilities(_)), "实际 {reason:?}");
+        assert!(
+            matches!(reason, UpdateReason::MissingCapabilities(ref missing) if missing == &["分区读写"]),
+            "能力不足优先于几何不一致，实际 {reason:?}"
+        );
     }
 
     #[test]
@@ -247,8 +263,9 @@ mod tests {
         assert_eq!(classify(&host), Fallback::Abort);
         let device = anyhow::anyhow!("加载器拒绝命令 MAINTAIN（0x11）：UNSUPPORTED(7)");
         assert_eq!(classify(&device), Fallback::Fel);
-        let wrapped = anyhow::anyhow!("外层上下文").context(format!("{host:#}"));
-        assert_eq!(classify(&wrapped), Fallback::Fel, "只有错误链里带 HostRejected 才算主机侧");
+        // 文本里带「主机侧校验失败」但类型不在错误链里：必须仍判设备侧（防住按文本匹配的实现）。
+        let text_only = anyhow::anyhow!("外层上下文").context(format!("{host:#}"));
+        assert_eq!(classify(&text_only), Fallback::Fel, "判据是类型而不是错误文本");
     }
 
     #[test]
