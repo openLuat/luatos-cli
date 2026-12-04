@@ -922,8 +922,17 @@ impl<L: UartLink> UartLoader<L> {
 
     /// 通过 UART 维护写更新 Bootloader：`MAINTAIN(4)` → 20 字节 `BEGIN` → `DATA` → `COMMIT`。
     ///
-    /// 主机侧前置校验（包内字节数/SHA-256、分区容量、eGON 结构）失败时返回 [`HostRejected`]，
-    /// 调用方据此判定「不该降级到 FEL」；设备侧与通信失败是普通错误，调用方降级 FEL。
+    /// 主机侧前置校验（包内字节数/SHA-256、分区容量、eGON 结构）失败时，返回的错误链里带
+    /// [`HostRejected`]；判据是 `err.chain().any(|cause| cause.downcast_ref::<HostRejected>().is_some())`，
+    /// 而不是顶层 `downcast_ref`——调用方通常还会加 `context`，只有逐级 downcast 才找得到它。
+    /// 上层据此判定「不该降级到 FEL」；设备侧与通信失败是普通错误，调用方降级 FEL。
+    ///
+    /// 注意：这里**故意不做**分区几何比对（对比 [`Self::checked_partinfo`]）。几何不符正是本次维护写要
+    /// 修复的状态，若要求 bootloader 分区几何与包一致，就再也进不到维护写，修复路径会被堵死。
+    /// 因此这里只要求条目存在且带 [`PARTITION_FLAG_MAINTENANCE`]。
+    ///
+    /// 发帧顺序与 [`Self::write_partition`] 相同：`PARTINFO` → `MAINTAIN(4)` → `BEGIN` → `DATA`… → `COMMIT`，
+    /// 后三步共用 `transfer_and_commit`。
     pub fn write_bootloader_maintenance(&mut self, package: &F101Package, image: &[u8], on_progress: &ProgressCallback, cancel: &AtomicBool) -> Result<WriteReport> {
         let meta = package.partition("bootloader").ok_or_else(|| host_reject("F101 固件包缺少 bootloader 分区"))?;
         if image.is_empty() {
@@ -1446,12 +1455,12 @@ pub fn partition_id(name: &str) -> Option<u32> {
     }
 }
 
-/// 本工具通过 UART 允许写入的分区 ID（bootloader/upgrade 明确拒绝）。
+/// 本工具通过普通写入口允许写入的分区 ID（bootloader 只走维护写，upgrade 只读）。
 fn writable_partition_id(partition: &str) -> Result<u32> {
     let id = partition_id(partition).with_context(|| format!("未知的 F101 分区名 {partition}"))?;
     ensure!(
         matches!(id, PARTITION_APP | PARTITION_SCRIPT | PARTITION_KV | PARTITION_LITTLEFS | PARTITION_RES),
-        "本工具不通过串口写分区 {partition}：仅支持 app/script/kv/littlefs（普通写）与 res（单次 MAINTAIN）"
+        "本工具不通过普通写入口写分区 {partition}：仅支持 app/script/kv/littlefs（普通写）与 res（单次 MAINTAIN）；bootloader 请走 write_bootloader_maintenance 维护写入口"
     );
     Ok(id)
 }
@@ -2383,7 +2392,7 @@ mod tests {
             let (on_progress, _log) = collect_progress();
             let before = loader.link().requests.len();
             let err = format!("{:#}", loader.write_partition(&fixture.package, partition, &image, &on_progress, &no_cancel()).unwrap_err());
-            assert!(err.contains("不通过串口写分区"), "{partition}: {err}");
+            assert!(err.contains("不通过普通写入口写分区"), "{partition}: {err}");
             assert_eq!(loader.link().requests.len(), before, "{partition} 被拒绝时不得再发命令");
         }
         let mut loader = loader_with(FakeLoader::new());

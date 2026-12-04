@@ -4,7 +4,8 @@
 //! [`F101Package`] 的元数据，调用方无法指定任意 flash 地址。
 //!
 //! 串口加载器见 [`uart`]：按分区写 app/script/kv/littlefs、显式请求时单次 `MAINTAIN` 写 res、
-//! 擦除 kv/littlefs、软件复位与启动标记等待；bootloader/upgrade 不经 UART 写入。
+//! 擦除 kv/littlefs、软件复位与启动标记等待；bootloader 只能走 UART 维护写
+//! （[`uart::UartLoader::write_bootloader_maintenance`]），upgrade 不经 UART 写入。
 //!
 //! 完整 run 对 F101S3/S4 一致：只要求分区读写、只写 app/script。旧 S3 包里的 res 镜像/分区
 //! 仍可解析，但 run 不会写入。F101S4 另外没有可用的 FEL 恢复路径，
@@ -25,7 +26,7 @@ pub(crate) mod mock;
 
 pub use controller::{ChannelPair, Controller, ControllerLink, ControllerReply, ResetControl};
 pub use fel::{FelDevice, FelProbeError, FelVersion};
-pub use uart::{BootMarkers, Codec, EraseReport, HelloInfo, PartitionInfo, ProtocolVersionError, UartLink, UartLoader, UartTiming, WriteReport};
+pub use uart::{BootMarkers, Codec, EraseReport, HelloInfo, HostRejected, PartitionInfo, ProtocolVersionError, UartLink, UartLoader, UartTiming, WriteReport};
 pub use workflow::{
     bootloader_only, erase_partition, execute, run, run_with_script, script, write_partition, F101Config, F101Hardware, F101Options, F101Report, F101Request, FlashBackend,
     LoaderSession, ResetSource,

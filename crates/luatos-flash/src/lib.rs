@@ -8,7 +8,8 @@
 //   - D126: ArtInChip AIC upgrade protocol over USB Bulk-Only Transport
 //   - Air6201: external SPI flash UART protocol
 //   - ESP32-C3 / ESP32-S3: native serial ROM loader
-//   - F101 (F101S3): native USB FEL + SPI NOR (bootloader) + UART loader (app/script/kv/littlefs/res)
+//   - F101 (F101S3 / F101S4): native USB FEL + SPI NOR (bootloader) + UART loader
+//     (app/script/kv/littlefs, res via single MAINTAIN, bootloader via maintenance write)
 //
 // `raw` 不实现任何协议，它是「任意 Flash 地址读写」的抽象层，
 // 由上面各芯片模块提供具体实现。
