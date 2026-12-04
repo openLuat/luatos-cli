@@ -1,15 +1,15 @@
 //! F101（F101S3 / F101S4）原生 USB FEL + 串口加载器 + SPI NOR 烧录。
 //!
-//! USB FEL 只提供「刷 Bootloader」这一条上层入口（仅 F101S3）：镜像、地址、容量全部来自
+//! USB FEL 只提供「刷 Bootloader」这一条上层入口，S3/S4 完全一致：镜像、地址、容量全部来自
 //! [`F101Package`] 的元数据，调用方无法指定任意 flash 地址。
 //!
 //! 串口加载器见 [`uart`]：按分区写 app/script/kv/littlefs、显式请求时单次 `MAINTAIN` 写 res、
-//! 擦除 kv/littlefs、软件复位与启动标记等待；bootloader 只能走 UART 维护写
-//! （[`uart::UartLoader::write_bootloader_maintenance`]），upgrade 不经 UART 写入。
+//! 擦除 kv/littlefs、软件复位与启动标记等待；bootloader 优先 UART 维护写
+//! （[`uart::UartLoader::write_bootloader_maintenance`]），失败再降级 FEL，upgrade 不经 UART 写入。
 //!
 //! 完整 run 对 F101S3/S4 一致：只要求分区读写、只写 app/script。旧 S3 包里的 res 镜像/分区
-//! 仍可解析，但 run 不会写入。F101S4 另外没有可用的 FEL 恢复路径，
-//! Bootloader 必须是设备上已安装的兼容版本，任何请求都不会枚举 FEL 或写 SPI NOR。
+//! 仍可解析，但 run 不会写入。Bootloader 更新同样不分型号：先试 UART 维护写，失败（或没有
+//! 可用的串口会话）才枚举 FEL 并写 SPI NOR。
 //!
 //! 协议参考 xfel v1.4.0（MIT，见 `XFEL-LICENSE`）：USB 帧与 SPI helper 见
 //! [`fel`] / [`spinor`] 模块文档。
@@ -29,8 +29,8 @@ pub use controller::{ChannelPair, Controller, ControllerLink, ControllerReply, R
 pub use fel::{FelDevice, FelProbeError, FelVersion};
 pub use uart::{BootMarkers, Codec, EraseReport, HelloInfo, HostRejected, PartitionInfo, ProtocolVersionError, UartLink, UartLoader, UartTiming, WriteReport};
 pub use workflow::{
-    bootloader_only, erase_partition, execute, run, run_with_script, script, write_partition, F101Config, F101Hardware, F101Options, F101Report, F101Request, FlashBackend,
-    LoaderSession, ResetSource,
+    bootloader_only, erase_partition, execute, run, run_with_script, script, write_partition, BootloaderUpdateRecord, F101Config, F101Hardware, F101Options, F101Report,
+    F101Request, FlashBackend, LoaderSession, ResetSource,
 };
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,9 +252,7 @@ impl BootloaderPlan {
 ///
 /// `image` 必须是 `.soc` 里 `bootloader` 分区的镜像字节（[`F101Package::image_bytes`]），
 /// 地址与容量全部取自包元数据；写完后会重新读回并比对 SHA-256。
-/// F101S4 没有 FEL 恢复路径，会在任何镜像校验/USB 等待之前直接拒绝。
 pub fn flash_bootloader(package: &F101Package, image: &[u8], selector: Option<&str>, on_progress: &ProgressCallback, cancel: Arc<AtomicBool>) -> Result<FelVersion> {
-    ensure!(!package.is_s4(), "F101S4 不支持通过 FEL 刷写 Bootloader：请使用已安装的兼容 Bootloader 通过 UART 下载");
     let plan = BootloaderPlan::build(package, image)?;
     check_cancel(&cancel)?;
     let message = format!("等待 F101 FEL 设备（最多 {} 秒）", DEFAULT_WAIT_TIMEOUT.as_secs());

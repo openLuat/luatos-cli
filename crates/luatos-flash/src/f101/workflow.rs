@@ -3111,7 +3111,49 @@ mod tests {
         assert_eq!(F101Request::Script { overlay: None }.required_capabilities(), CAP_PARTITION);
     }
 
-    // ─── F101S4：只写 app/script，禁止 FEL ───
+    // ─── S3/S4 同一份逻辑：能力足够时不碰 FEL ───
+
+    /// S4 与 S3 完全一致：握手失败时同样可以经 FEL 恢复 Bootloader。
+    #[test]
+    fn s4_missing_loader_falls_back_to_fel_like_s3() {
+        let fixture = Fixture::s4();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::missing(), LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("S4 握手失败也应当经 FEL 恢复");
+        assert_eq!(report.bootloader_update.unwrap().channel, BootloaderChannel::Fel);
+    }
+
+    /// `flash bootloader` 对 S4 同样可用，且给了目标串口时先走 UART。
+    #[test]
+    fn s4_bootloader_only_is_supported_and_prefers_uart() {
+        let fixture = Fixture::s4();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::BootloaderOnly,
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("S4 的 flash bootloader 应当可用");
+        assert_eq!(report.bootloader_update.unwrap().channel, BootloaderChannel::Uart);
+    }
 
     /// S4 完整 run 只写 app → script，只要求分区读写（不需要 res 维护写）。
     #[test]
@@ -3132,13 +3174,13 @@ mod tests {
             &progress,
             Arc::clone(&cancel),
         )
-        .expect("S4 完整 run 只需分区读写能力");
+        .expect("完整 run 只需分区读写能力");
 
         let written: Vec<&str> = report.writes.iter().map(|write| write.partition.as_str()).collect();
-        assert_eq!(written, vec!["app", "script"], "S4 只写 app/script，不虚构 res");
-        assert!(report.fel.is_none(), "S4 能力足够时不得访问 FEL");
-        assert!(!report.bootloader_updated && !report.bootloader_readback_verified, "S4 不得虚构 Bootloader 更新");
-        let boot = report.boot.expect("S4 run 仍然等待启动标记");
+        assert_eq!(written, vec!["app", "script"], "能力足够时只写 app/script，不虚构 res");
+        assert!(report.fel.is_none(), "能力足够时不得访问 FEL");
+        assert!(!report.bootloader_updated && !report.bootloader_readback_verified, "能力足够时不得虚构 Bootloader 更新");
+        let boot = report.boot.expect("run 仍然等待启动标记");
         assert_eq!(boot.source_id, SOURCE_ID);
 
         let state = backend.log.borrow();
@@ -3149,17 +3191,27 @@ mod tests {
         assert_eq!(state.bauds, vec![DEFAULT_BAUD; 2]);
     }
 
-    /// 低层 `crate::f101::flash_bootloader` 也不能绕过 workflow：S4 必须在取消检查/FEL 等待前拒绝。
+    /// 低层 `crate::f101::flash_bootloader` 不再按型号分支：S4 与 S3 走同一条主机侧流程。
     #[test]
-    fn s4_low_level_flash_bootloader_is_rejected_before_fel() {
-        let fixture = Fixture::s4();
+    fn s4_low_level_flash_bootloader_matches_s3() {
         let (progress, _log) = progress_log();
-        // 已置位的取消标志：旧实现先构建计划，再在 check_cancel 处报“用户取消”。
-        let error =
-            crate::f101::flash_bootloader(&fixture.package, &fixture.bootloader, None, &progress, Arc::new(AtomicBool::new(true))).expect_err("S4 不允许通过 FEL 刷 Bootloader");
+        let s4 = Fixture::s4();
+        let s3 = Fixture::new();
+        // 已置位的取消标志：走到这里说明镜像校验已完成、烧录计划已构建，型号门禁不再拦人。
+        let cancelled = || Arc::new(AtomicBool::new(true));
+        let s4_error = crate::f101::flash_bootloader(&s4.package, &s4.bootloader, None, &progress, cancelled()).unwrap_err();
+        let s3_error = crate::f101::flash_bootloader(&s3.package, &s3.bootloader, None, &progress, cancelled()).unwrap_err();
+        let text = format!("{s4_error:#}");
+        assert!(text.contains("用户取消"), "S4 必须与 S3 一样进入取消检查：{text}");
+        assert!(!text.contains("F101S4"), "不得再按型号拒绝：{text}");
+        assert_eq!(text, format!("{s3_error:#}"), "同一份输入下 S3/S4 的低层入口必须完全一致");
+
+        // 坏镜像同样按镜像校验失败报出来，而不是型号拒绝。
+        let mut corrupted = s4.bootloader.clone();
+        corrupted[0] ^= 0xff;
+        let error = crate::f101::flash_bootloader(&s4.package, &corrupted, None, &progress, Arc::new(AtomicBool::new(false))).unwrap_err();
         let text = format!("{error:#}");
-        assert!(text.contains("F101S4"), "必须直接点明 S4 不支持：{text}");
-        assert!(!text.contains("用户取消"), "拒绝必须早于取消检查与 FEL 等待：{text}");
+        assert!(text.contains("SHA-256"), "S4 的坏镜像必须走同一份校验：{text}");
     }
 
     /// S4 计划在硬件前读取并校验包内 Bootloader；缺镜像时报统一的 bootloader/app 清单且不碰硬件。
