@@ -237,10 +237,10 @@ pub(crate) fn f101_emit_report(format: &OutputFormat, command: &str, result: &st
             match &report.bootloader_update {
                 Some(update) => {
                     println!(
-                        "  Bootloader: 经 {} 更新（{}，读回校验{}）",
+                        "  Bootloader: 经 {}（{}，读回校验{}）",
                         match update.channel {
-                            BootloaderChannel::Uart => "UART 维护写",
-                            BootloaderChannel::Fel => "USB FEL",
+                            BootloaderChannel::Uart => "UART 维护写更新",
+                            BootloaderChannel::Fel => "USB FEL 更新",
                         },
                         update.reason,
                         if update.readback_verified { "通过" } else { "未确认" }
