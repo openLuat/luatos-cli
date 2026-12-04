@@ -135,8 +135,13 @@ pub fn describe(reason: &UpdateReason) -> String {
 
 /// 需要更新但未授权时的错误信息。
 pub fn unauthorized_message(reason: &UpdateReason) -> String {
+    // `NoLoader` 没有串口加载器会话，没有 UART 维护写可试：措辞不能许诺「先 UART」。
+    let how = match reason {
+        UpdateReason::NoLoader => "没有可用的串口加载器会话，将直接走 USB FEL",
+        _ => "先 UART 维护写，失败自动降级 FEL",
+    };
     format!(
-        "F101 需要更新 Bootloader（{}）：加 --update-bootloader 授权更新（先 UART 维护写，失败自动降级 FEL），或改用 `flash bootloader`",
+        "F101 需要更新 Bootloader（{}）：加 --update-bootloader 授权更新（{how}），或改用 `flash bootloader`",
         describe(reason)
     )
 }
@@ -173,7 +178,7 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
             }
             Err(error) => match classify(&error) {
                 Fallback::Abort => {
-                    return Err(error.context("F101 Bootloader 主机侧校验失败：未写入任何字节，也不降级 FEL"));
+                    return Err(error.context("F101 Bootloader 未写入任何字节，也不降级 FEL"));
                 }
                 Fallback::Fel => {
                     uart_write_failed = true;
@@ -183,9 +188,15 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
         }
     }
 
-    session
-        .flash_bootloader_via_fel(image)
-        .map_err(|error| error.context(both_channels_failed_note(uart_attempted, uart_write_failed)))?;
+    // FEL 写入失败：主机侧校验（包/镜像结构）失败时硬件根本没被碰，不能贴 NOR 告警；
+    // 只有设备侧/通信失败才说明两条通道都没能完成更新。
+    session.flash_bootloader_via_fel(image).map_err(|error| {
+        let note = match classify(&error) {
+            Fallback::Abort => HOST_REJECTED_NO_WRITE.to_string(),
+            Fallback::Fel => both_channels_failed_note(uart_attempted, uart_write_failed),
+        };
+        error.context(note)
+    })?;
     if session.target_port().is_empty() {
         // 没有目标串口：无法回连核对，FEL 的整包读回 SHA-256 就是唯一证据。
         return Ok(UpdateOutcome {
@@ -194,9 +205,8 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
         });
     }
     // 只回连、不做能力门禁：能力仍缺要由下面的 assess 报出来，不能报成「重新握手失败」。
-    session
-        .reconnect_loader()
-        .map_err(|error| error.context(both_channels_failed_note(uart_attempted, uart_write_failed)))?;
+    // 走到这里 FEL 已经写完并整包读回校验过，不能再说「FEL 也未成功」。
+    session.reconnect_loader().map_err(|error| error.context(BOOTLOADER_WRITTEN_NO_UART))?;
     if let Some(still) = session.reassess()? {
         anyhow::bail!("FEL 更新 Bootloader 后加载器仍不满足要求（{}）：不再二次写入，请人工检查设备", describe(&still));
     }
@@ -206,10 +216,17 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
     })
 }
 
-/// 两条通道都失败时的收尾说明：必须点明设备可能已经无法从 NOR 启动。
+/// 主机侧校验失败：镜像/包有问题，硬件没有被碰。
+const HOST_REJECTED_NO_WRITE: &str = "F101 Bootloader 未写入任何字节：固件包/镜像校验未通过，设备没有被改动";
+
+/// FEL 已经写入并读回校验通过，但设备没有回到串口加载器。
+const BOOTLOADER_WRITTEN_NO_UART: &str = "Bootloader 已写入成功，但设备没有回到串口加载器：设备可能已无法从 NOR 启动，需要按住 FEL 上电后重试";
+
+/// **FEL 写入本身失败**时的收尾说明：必须点明设备可能已经无法从 NOR 启动。
 ///
-/// 试过 UART 与根本没有 UART 会话不能混为一谈，`uart_write_failed` 再区分
-/// 「维护写失败」与「维护写成功但回连失败」。
+/// 只用于 FEL 没写成的场景；试过 UART 与根本没有 UART 会话不能混为一谈，
+/// `uart_write_failed` 再区分「维护写失败」与「维护写成功但回连失败」。
+/// FEL 写成功、只是设备没回到 UART 时用 [`BOOTLOADER_WRITTEN_NO_UART`]。
 fn both_channels_failed_note(uart_attempted: bool, uart_write_failed: bool) -> String {
     let what = match (uart_attempted, uart_write_failed) {
         (true, true) => "UART 维护写与 FEL 均未成功",

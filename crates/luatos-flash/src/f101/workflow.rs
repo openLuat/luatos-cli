@@ -80,6 +80,10 @@ pub const PROMPT_FEL_MANUAL_RESET: &str = "Bootloader 已通过 FEL 更新：请
 pub const PROMPT_BOOT_MANUAL_RESET: &str =
     "加载器不支持软件复位且没有控制器：请手动 EN 复位或断电重新上电，本工具等待启动行（F101_CSDK_BOOT/F101_BOOT）与就绪标记（F101_CSDK_READY/F101_UART_READY）";
 
+/// `PARTINFO` 读失败是通信/设备错误：不能折成空表当成「设备分区全丢」，
+/// 否则一次串口抖动就会被判成布局不一致并触发 Bootloader 擦写。
+const PARTINFO_FAILURE: &str = "读取 F101 加载器 PARTINFO 失败：这是通信/设备错误，不能当作分区布局不一致";
+
 /// 握手失败后的重试间隔（每轮 `HELLO` 自身还有重发窗口）。
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(50);
 /// 人工进入 FEL 时的枚举轮询间隔。
@@ -347,7 +351,7 @@ pub struct F101Report {
     pub bootloader_update: Option<BootloaderUpdateRecord>,
     /// FEL 详情。
     pub fel: Option<FelRecord>,
-    /// Bootloader 更新前的握手（没有握手时缺省）。
+    /// Bootloader 更新前的握手（没有握手时缺省）。名字沿用旧版，UART 通道也会填。
     pub hello_before_fel: Option<HelloRecord>,
     /// 实际用于写入的握手。
     pub hello: Option<HelloRecord>,
@@ -661,7 +665,8 @@ struct PlannedWrite {
 
 /// 硬件前的准备结果：需要的镜像已经读完并通过包内校验。
 struct Plan {
-    /// `run`/`bootloader_only` 预先读好的 Bootloader 镜像；其他请求在需要 FEL 时才读。
+    /// `run`/`bootloader_only` 预先读好的 Bootloader 镜像；其他请求在需要更新 Bootloader 时才读
+    /// （UART 维护写与 FEL 都用这一份）。
     bootloader: Option<Vec<u8>>,
     writes: Vec<PlannedWrite>,
     erases: Vec<String>,
@@ -1020,7 +1025,9 @@ impl Session<'_> {
     /// 执行计划：UART 入口（含必要时的 Bootloader 更新）→ 写入/擦除 → 启动验证。
     fn drive(&mut self) -> Result<()> {
         if !self.plan.needs_uart {
-            // `flash bootloader` 且没有目标串口：只能走 FEL。
+            // 只有 `flash bootloader` 会把 `needs_uart` 置 false；将来新增请求必须显式处理，
+            // 不能在这里静默刷 Bootloader 并跳过 writes/erases/verify_boot。
+            ensure!(self.plan.explicit_bootloader, "内部错误：只有 flash bootloader 可以跳过串口直接走 FEL");
             let image = self.bootloader_image()?;
             let outcome = bootloader::update(self, &UpdateReason::Explicit, &image)?;
             self.record_bootloader_update(&UpdateReason::Explicit, outcome);
@@ -1145,8 +1152,12 @@ impl Session<'_> {
         self.enter_uart_mode(&mut *loader)?;
         let ready = match self.handshake(&mut *loader)? {
             Handshake::Ready(info) => {
-                // PARTINFO 读不到时按空表处理：能力检查先于几何比对，缺能力会先命中。
-                let partinfo = loader.partinfo().unwrap_or_default();
+                let partinfo = match loader.partinfo() {
+                    Ok(entries) => entries,
+                    // 能力不足时设备本来就不接受 PARTINFO；交给 assess 报 MissingCapabilities。
+                    Err(_) if !info.supports(CAP_PARTITION) => Vec::new(),
+                    Err(error) => return Err(error.context(PARTINFO_FAILURE)),
+                };
                 Some((info, partinfo))
             }
             Handshake::Missing(error) => {
@@ -1264,7 +1275,7 @@ impl Session<'_> {
         }
         self.package
             .image_bytes("bootloader", self.archive)
-            .context("F101 固件包缺少可用的 Bootloader 镜像，无法通过 FEL 更新 Bootloader")
+            .context("F101 固件包缺少可用的 Bootloader 镜像，无法更新 Bootloader")
     }
 
     /// 用当前会话重新读取 `PARTINFO` 并判定是否仍需更新。
@@ -1273,7 +1284,12 @@ impl Session<'_> {
         let hello = self.hello.context("尚未与 F101 串口加载器握手")?;
         let partinfo = {
             let loader = self.loader.as_mut().context("尚未建立 F101 串口加载器会话")?;
-            loader.partinfo().unwrap_or_default()
+            match loader.partinfo() {
+                Ok(entries) => entries,
+                // 能力不足时设备本来就不接受 PARTINFO；交给 assess 报 MissingCapabilities。
+                Err(_) if !hello.supports(CAP_PARTITION) => Vec::new(),
+                Err(error) => return Err(error.context(PARTINFO_FAILURE)),
+            }
         };
         let state = HandshakeState::Ready {
             hello: &hello,
@@ -1741,6 +1757,8 @@ mod tests {
         fail_bootloader_maintenance: bool,
         /// UART 维护写 Bootloader 被主机侧校验拒绝（镜像不是 eGON 之类）。
         reject_bootloader_maintenance: bool,
+        /// `PARTINFO` 读取失败（模拟串口超时/CRC/应答长度不符）。
+        fail_partinfo: bool,
     }
 
     impl LoaderScript {
@@ -1754,6 +1772,7 @@ mod tests {
                 partitions: None,
                 fail_bootloader_maintenance: false,
                 reject_bootloader_maintenance: false,
+                fail_partinfo: false,
             }
         }
 
@@ -1767,6 +1786,7 @@ mod tests {
                 partitions: None,
                 fail_bootloader_maintenance: false,
                 reject_bootloader_maintenance: false,
+                fail_partinfo: false,
             }
         }
 
@@ -1780,6 +1800,7 @@ mod tests {
                 partitions: None,
                 fail_bootloader_maintenance: false,
                 reject_bootloader_maintenance: false,
+                fail_partinfo: false,
             }
         }
 
@@ -1816,6 +1837,11 @@ mod tests {
 
         fn reject_bootloader_maintenance(mut self) -> Self {
             self.reject_bootloader_maintenance = true;
+            self
+        }
+
+        fn fail_partinfo(mut self) -> Self {
+            self.fail_partinfo = true;
             self
         }
     }
@@ -1863,6 +1889,8 @@ mod tests {
         /// UART 维护写 Bootloader 的镜像记录。
         bootloader_maintenance: Vec<Vec<u8>>,
         fail_fel: bool,
+        /// FEL 烧录被主机侧校验拒绝（镜像结构非法之类）。
+        reject_fel: bool,
         /// 逐次探测的应答；用完按 `probe_default` 应答。
         probes: VecDeque<ProbeOutcome>,
         /// 队列空时的默认探测应答。
@@ -1987,6 +2015,9 @@ mod tests {
             _cancel: Arc<AtomicBool>,
         ) -> Result<FelIdentity> {
             let mut log = self.log.borrow_mut();
+            if log.reject_fel {
+                return Err(anyhow::Error::new(HostRejected("模拟 FEL 镜像 eGON 结构非法".to_string())));
+            }
             if log.fail_fel {
                 bail!("模拟 FEL 烧录失败：Bootloader 未写入");
             }
@@ -2156,6 +2187,9 @@ mod tests {
 
         fn partinfo(&mut self) -> Result<Vec<PartitionInfo>> {
             self.check_writable()?;
+            if self.script.fail_partinfo {
+                bail!("模拟 PARTINFO 读取失败：应答超时");
+            }
             let entries = self.script.partitions.clone().unwrap_or_else(loader_partitions);
             Ok(entries
                 .into_iter()
@@ -2802,9 +2836,9 @@ mod tests {
         assert!(text.contains("按住 FEL 上电"), "{text}");
     }
 
-    /// FEL 写入成功但回连握手失败：错误同样要写「设备可能已无法从 NOR 启动」。
+    /// FEL 写入成功但回连握手失败：要写「已写入成功」+ NOR 告警，不能说 FEL 也失败。
     #[test]
-    fn fel_update_then_reconnect_fails_reports_both_channels_failed() {
+    fn fel_update_then_reconnect_fails_reports_bootloader_written() {
         let fixture = Fixture::new();
         let mut archive = fixture.archive();
         // 第一段给 UART 维护写，之后两段都应答不上（第二段被队列复用）。
@@ -2822,12 +2856,98 @@ mod tests {
         )
         .expect_err("FEL 写完回连失败必须报错");
         let text = format!("{error:#}");
-        assert!(text.contains("UART 维护写之后回连失败，FEL 也未成功"), "{text}");
+        assert!(text.contains("Bootloader 已写入成功，但设备没有回到串口加载器"), "{text}");
         assert!(text.contains("设备可能已无法从 NOR 启动"), "{text}");
         assert!(text.contains("按住 FEL 上电"), "{text}");
+        assert!(!text.contains("FEL 也未成功"), "FEL 已经写成功，不能这么说：{text}");
         let state = backend.log.borrow();
         assert_eq!(state.bootloader_maintenance.len(), 1);
         assert_eq!(state.bootloader_flashes.len(), 1, "FEL 确实写过一次");
+    }
+
+    /// PARTINFO 读取失败是通信/设备错误：不能当成「分区全丢」去更新 Bootloader。
+    #[test]
+    fn partinfo_failure_is_not_a_layout_mismatch() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES).fail_partinfo()]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("PARTINFO 读失败必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("PARTINFO 读取失败"), "{text}");
+        assert!(!text.contains("布局与固件包不一致"), "读失败不得报成布局不一致：{text}");
+        let state = backend.log.borrow();
+        assert!(state.bootloader_maintenance.is_empty(), "读失败不得尝试写 Bootloader");
+        assert!(state.bootloader_flashes.is_empty(), "读失败不得升级到 FEL");
+        assert!(state.writes.is_empty(), "读失败不得写任何分区");
+    }
+
+    /// 已授权但没有任何触发：无论如何都不动 Bootloader。
+    #[test]
+    fn authorized_update_does_not_touch_bootloader_when_layout_matches() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("布局与能力都一致时 run 应当成功");
+
+        assert!(report.bootloader_update.is_none(), "没有触发就不得记录更新");
+        let state = backend.log.borrow();
+        assert!(state.bootloader_maintenance.is_empty(), "没有触发时不得尝试 UART 维护写");
+        assert!(state.bootloader_flashes.is_empty(), "没有触发时不得访问 FEL");
+        assert_eq!(partitions(&state), vec!["app", "script"], "分区写入照常进行");
+    }
+
+    /// FEL 通道的主机侧校验失败：直接报错，不把责任甩给 NOR。
+    #[test]
+    fn fel_host_side_rejection_does_not_blame_nor_boot() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        backend.log.borrow_mut().reject_fel = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        // 省略目标串口：只能走 FEL，等价于 `flash bootloader` 没给 `--port`。
+        let options = F101Options {
+            port: String::new(),
+            ..authorized_options(Some("COM15"))
+        };
+        let error = execute(
+            &mut backend,
+            F101Request::BootloaderOnly,
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("FEL 主机侧校验失败必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("主机侧校验失败"), "{text}");
+        assert!(text.contains("未写入任何字节"), "{text}");
+        assert!(!text.contains("设备可能已无法从 NOR 启动"), "主机侧问题不能甩给 NOR：{text}");
+        assert!(!text.contains("按住 FEL 上电"), "{text}");
+        assert!(backend.log.borrow().bootloader_flashes.is_empty(), "主机侧拒绝不得写入 Bootloader");
     }
 
     /// 根本没有 UART 会话时，不得声称「UART 维护写也失败」。

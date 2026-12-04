@@ -255,7 +255,9 @@ impl BootloaderPlan {
 /// `image` 必须是 `.soc` 里 `bootloader` 分区的镜像字节（[`F101Package::image_bytes`]），
 /// 地址与容量全部取自包元数据；写完后会重新读回并比对 SHA-256。
 pub fn flash_bootloader(package: &F101Package, image: &[u8], selector: Option<&str>, on_progress: &ProgressCallback, cancel: Arc<AtomicBool>) -> Result<FelVersion> {
-    let plan = BootloaderPlan::build(package, image)?;
+    // 烧录计划（bytes/SHA-256/容量/eGON 结构）全是主机侧校验：失败时硬件没被碰，
+    // 标成 `HostRejected` 才能让上层 `bootloader::classify` 判成主机侧而不去甩锅给 NOR。
+    let plan = BootloaderPlan::build(package, image).map_err(|error| anyhow::Error::new(HostRejected(format!("{error:#}"))))?;
     check_cancel(&cancel)?;
     let message = format!("等待 F101 FEL 设备（最多 {} 秒）", DEFAULT_WAIT_TIMEOUT.as_secs());
     report(on_progress, 0.0, &message);
