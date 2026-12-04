@@ -924,7 +924,7 @@ impl<L: UartLink> UartLoader<L> {
     ///
     /// 主机侧前置校验（包内字节数/SHA-256、分区容量、eGON 结构）失败时，返回的错误链里带
     /// [`HostRejected`]；判据是 `err.chain().any(|cause| cause.downcast_ref::<HostRejected>().is_some())`，
-    /// 而不是顶层 `downcast_ref`——调用方通常还会加 `context`，只有逐级 downcast 才找得到它。
+    /// 而不是顶层 `downcast_ref`——若调用方套了 `context`，只有逐级 downcast 才找得到它。
     /// 上层据此判定「不该降级到 FEL」；设备侧与通信失败是普通错误，调用方降级 FEL。
     ///
     /// 注意：这里**故意不做**分区几何比对（对比 [`Self::checked_partinfo`]）。几何不符正是本次维护写要
@@ -1456,13 +1456,16 @@ pub fn partition_id(name: &str) -> Option<u32> {
 }
 
 /// 本工具通过普通写入口允许写入的分区 ID（bootloader 只走维护写，upgrade 只读）。
+///
+/// 白名单语义（默认拒绝）：以后 `partition_id` 新增分区时，必须先显式加进允许集合才能写。
 fn writable_partition_id(partition: &str) -> Result<u32> {
     let id = partition_id(partition).with_context(|| format!("未知的 F101 分区名 {partition}"))?;
-    ensure!(
-        matches!(id, PARTITION_APP | PARTITION_SCRIPT | PARTITION_KV | PARTITION_LITTLEFS | PARTITION_RES),
-        "本工具不通过普通写入口写分区 {partition}：仅支持 app/script/kv/littlefs（普通写）与 res（单次 MAINTAIN）；bootloader 请走 write_bootloader_maintenance 维护写入口"
-    );
-    Ok(id)
+    match id {
+        PARTITION_APP | PARTITION_SCRIPT | PARTITION_KV | PARTITION_LITTLEFS | PARTITION_RES => Ok(id),
+        PARTITION_BOOTLOADER => bail!("分区 bootloader 只能走维护写入口 write_bootloader_maintenance（MAINTAIN(4) 授权 + 主机侧 eGON 校验），普通写入口不写它"),
+        PARTITION_UPGRADE => bail!("分区 upgrade 是升级/只读区，本工具不写它"),
+        _ => bail!("本工具不通过普通写入口写分区 {partition}：仅支持 app/script/kv/littlefs（普通写）与 res（单次 MAINTAIN）"),
+    }
 }
 
 /// 若固件包为该分区声明了镜像，则再次核对字节数与 SHA-256（防止写错文件）。
@@ -2385,14 +2388,17 @@ mod tests {
     #[test]
     fn write_rejects_forbidden_partitions_before_any_frame() {
         let fixture = Fixture::new();
-        for partition in ["bootloader", "upgrade"] {
+        // 按分区核对各自的稳定片段：文案串到另一个分区（例如写 upgrade 却提示 bootloader 入口）要能被发现。
+        for (partition, expected) in [("bootloader", "write_bootloader_maintenance"), ("upgrade", "只读")] {
+            let other = if partition == "bootloader" { "只读" } else { "write_bootloader_maintenance" };
             let image = if partition == "bootloader" { fixture.bootloader.clone() } else { vec![0u8; 16] };
             let mut loader = loader_with(FakeLoader::new());
             loader.hello().unwrap();
             let (on_progress, _log) = collect_progress();
             let before = loader.link().requests.len();
             let err = format!("{:#}", loader.write_partition(&fixture.package, partition, &image, &on_progress, &no_cancel()).unwrap_err());
-            assert!(err.contains("不通过普通写入口写分区"), "{partition}: {err}");
+            assert!(err.contains(expected), "{partition} 必须给出专属提示：{err}");
+            assert!(!err.contains(other), "{partition} 的提示不得串到另一个分区：{err}");
             assert_eq!(loader.link().requests.len(), before, "{partition} 被拒绝时不得再发命令");
         }
         let mut loader = loader_with(FakeLoader::new());
