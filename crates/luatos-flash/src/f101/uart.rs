@@ -1522,12 +1522,12 @@ mod tests {
 
     use luatos_soc::SocArchive;
 
-    /// 测试分区表：顺序即协议分区 ID，几何与 101 布局一致（16 MiB NOR）。
-    const TEST_PARTITIONS: [(&str, u32, u32, u32); 7] = [
+    /// 测试分区表：顺序即协议分区 ID，几何与 101 布局一致（16 MiB NOR，6 个分区连成整片）。
+    const TEST_PARTITIONS: [(&str, u32, u32, u32); 6] = [
         ("app", 0x020000, 0x380000, PARTITION_FLAG_WRITE | PARTITION_FLAG_APP_IMAGE | PARTITION_FLAG_READ),
         ("script", 0x3A0000, 0x380000, PARTITION_FLAG_WRITE | PARTITION_FLAG_READ),
         ("kv", 0xFF0000, 0x010000, PARTITION_FLAG_WRITE | PARTITION_FLAG_ERASE | PARTITION_FLAG_READ),
-        ("littlefs", 0xE70000, 0x180000, PARTITION_FLAG_WRITE | PARTITION_FLAG_ERASE | PARTITION_FLAG_READ),
+        ("littlefs", 0xC20000, 0x3D0000, PARTITION_FLAG_WRITE | PARTITION_FLAG_ERASE | PARTITION_FLAG_READ),
         (
             "bootloader",
             0x000000,
@@ -1535,7 +1535,6 @@ mod tests {
             PARTITION_FLAG_READ | PARTITION_FLAG_MAINTENANCE | PARTITION_FLAG_BOOT_IMAGE,
         ),
         ("upgrade", 0x720000, 0x500000, PARTITION_FLAG_READ),
-        ("res", 0xC20000, 0x250000, PARTITION_FLAG_READ | PARTITION_FLAG_MAINTENANCE),
     ];
     const FLASH_SIZE: u64 = 0x100_0000;
     const APP_LIMIT: u32 = 0x38_0000;
@@ -2271,25 +2270,6 @@ mod tests {
         assert_eq!(loader.link().transfer, fixture.script);
     }
 
-    /// res 必须先发一次 MAINTAIN，再走 20 字节 BEGIN。
-    #[test]
-    fn write_res_requires_single_maintain() {
-        let fixture = Fixture::new();
-        let mut loader = loader_with(FakeLoader::new());
-        loader.hello().unwrap();
-        let (on_progress, _log) = collect_progress();
-        let report = loader
-            .write_partition(&fixture.package, "res", &fixture.res, &on_progress, &no_cancel())
-            .expect("维护写 res 成功");
-        assert_eq!(report.partition_id, PARTITION_RES);
-        assert_eq!(loader.link().maintained, vec![PARTITION_RES]);
-        let maintain = loader.link().requests.iter().position(|(command, ..)| *command == CMD_MAINTAIN).unwrap();
-        let begin = loader.link().requests.iter().position(|(command, ..)| *command == CMD_BEGIN).unwrap();
-        assert!(maintain < begin, "MAINTAIN 必须在 BEGIN 之前");
-        assert_eq!(loader.link().count(CMD_MAINTAIN), 1, "一次写入只授权一次");
-        assert_eq!(loader.link().transfer, fixture.res);
-    }
-
     #[test]
     fn write_rejects_forbidden_partitions_before_any_frame() {
         let fixture = Fixture::new();
@@ -2314,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn write_requires_partition_and_maintenance_capabilities() {
+    fn write_requires_partition_capability() {
         let fixture = Fixture::new();
         // 缺少 bit2：普通分区写直接失败，不发任何命令。
         let mut fake = FakeLoader::new();
@@ -2329,18 +2309,11 @@ mod tests {
         assert!(err.contains("不支持分区写入"), "{err}");
         assert_eq!(loader.link().count(CMD_PARTINFO), 0, "能力不足时不得访问分区表");
 
-        // 有 bit2 但缺 bit7：res 维护写失败；script 仍可写（deflate/NORREAD 不是门槛）。
+        // 有 bit2 但缺 deflate/NORREAD：普通分区写仍可进行。
         let mut fake = FakeLoader::new();
         fake.capabilities = CAP_RAW | CAP_PARTITION | (4096 << CAP_DATA_LIMIT_SHIFT);
         let mut loader = loader_with(fake);
         loader.hello().unwrap();
-        let err = format!(
-            "{:#}",
-            loader.write_partition(&fixture.package, "res", &fixture.res, &on_progress, &no_cancel()).unwrap_err()
-        );
-        assert!(err.contains("res 维护写入"), "{err}");
-        assert_eq!(loader.link().count(CMD_MAINTAIN), 0);
-        assert_eq!(loader.link().count(CMD_BEGIN), 0);
         loader
             .write_partition(&fixture.package, "script", &fixture.script, &on_progress, &no_cancel())
             .expect("缺少 deflate/NORREAD 不应阻止普通分区写");
@@ -2474,8 +2447,8 @@ mod tests {
         }
         assert_eq!(loader.link().count(CMD_BEGIN), begins, "拒绝时不得发 BEGIN");
 
-        // 自定义镜像仍然受分区容量约束（这里 littlefs 只有 0x180000）。
-        let oversized = vec![0u8; 0x18_0001];
+        // 自定义镜像仍然受分区容量约束（这里 littlefs 是 0x3D0000）。
+        let oversized = vec![0u8; 0x3D_0001];
         let err = format!(
             "{:#}",
             loader

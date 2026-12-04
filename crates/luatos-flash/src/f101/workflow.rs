@@ -1467,15 +1467,14 @@ mod tests {
     use crate::f101::fel::FelProbeError;
     use crate::f101::uart::{partition_id, Codec, PARTITION_APP};
 
-    /// 测试分区表：几何与 101 布局一致（16 MiB NOR，7 个分区连成整片）。
-    const TEST_PARTITIONS: [(&str, u32, u32); 7] = [
+    /// 测试分区表：几何与 101 布局一致（16 MiB NOR，6 个分区连成整片）。
+    const TEST_PARTITIONS: [(&str, u32, u32); 6] = [
         ("app", 0x020000, 0x380000),
         ("script", 0x3A0000, 0x380000),
         ("kv", 0xFF0000, 0x010000),
-        ("littlefs", 0xE70000, 0x180000),
+        ("littlefs", 0xC20000, 0x3D0000),
         ("bootloader", 0x000000, 0x020000),
         ("upgrade", 0x720000, 0x500000),
-        ("res", 0xC20000, 0x250000),
     ];
     const FLASH_SIZE: u64 = 0x100_0000;
     const APP_LIMIT: u32 = 0x38_0000;
@@ -1519,8 +1518,7 @@ mod tests {
             Self::with_images(&["bootloader", "app", "script"])
         }
 
-        /// F101S4 测试夹具：chip.type 换成 S4，`res` 那段几何改名为 `reserved`，
-        /// 其余分区几何沿用同一份 101 布局。
+        /// F101S4 测试夹具：chip.type 换成 S4，分区几何沿用同一份 101 布局。
         fn s4() -> Self {
             Self::build(&["bootloader", "app", "script"], Some(SOURCE_ID), "f101s4", true)
         }
@@ -1540,7 +1538,6 @@ mod tests {
         /// 新 SDK 的包只是没有这个文件）；`source_id` 决定 app 镜像里是否带
         /// `F101_CSDK_BOOT … source=` 启动行。
         fn build(names: &[&str], source_id: Option<&str>, chip_type: &str, script_embedded: bool) -> Self {
-            let s4 = chip_type.eq_ignore_ascii_case("f101s4");
             let bootloader = egon_bootloader();
             let mut app = vec![0x11u8; 8192];
             if let Some(source) = source_id {
@@ -1554,8 +1551,6 @@ mod tests {
                 if matches!(name, "bootloader" | "app" | "script") && !names.contains(&name) {
                     continue;
                 }
-                // S4 没有 res 分区：同一段几何改名为 reserved。
-                let name = if s4 && name == "res" { "reserved" } else { name };
                 partitions.insert(name.to_string(), serde_json::json!({"offset": format!("0x{offset:X}"), "size": format!("0x{size:X}")}));
             }
             let layout = serde_json::json!({
@@ -2529,11 +2524,7 @@ mod tests {
     fn s4_run_writes_app_and_script_without_maintenance_capability() {
         let fixture = Fixture::s4();
         assert!(fixture.package.is_s4(), "夹具必须是 S4 包");
-        assert!(
-            fixture.package.partition("res").is_none() && fixture.package.partition("reserved").is_some(),
-            "S4 用 reserved 取代 res，几何保持 7 分区"
-        );
-        assert_eq!(fixture.package.partitions().len(), 7);
+        assert_eq!(fixture.package.partitions().len(), 6, "S3/S4 共用同一份六段布局");
         let mut archive = fixture.archive();
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(CAP_PARTITION)]);
         let (progress, _log) = progress_log();
