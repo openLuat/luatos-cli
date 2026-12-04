@@ -772,35 +772,51 @@ pub fn cmd_flash_run_with_script(
     Ok(())
 }
 
+/// 进度去重闸门：同一 `(percent, stage, message)` 的重复事件不再输出。
+///
+/// 只比 `(percent, stage)` 会把同一百分比下的**不同提示**吞掉（`stage` 恒为 `F101`）：
+/// 例如「更新 Bootloader」之后的「请按住 FEL 触点」从来没被显示出来。
+struct ProgressGate {
+    step: f32,
+    last: (f32, String, String),
+}
+
+impl ProgressGate {
+    fn new(step: u8) -> Self {
+        Self {
+            step: step as f32,
+            last: (f32::NEG_INFINITY, String::new(), String::new()),
+        }
+    }
+
+    /// 完成/错误始终输出；否则阶段、**消息文本**或步进之一有变化才输出。
+    ///
+    /// 传输阶段每 tick 百分比都在变，只看步进不会因为带上消息而多打印。
+    fn accept(&mut self, progress: &luatos_flash::FlashProgress) -> bool {
+        if progress.done || progress.error {
+            return true;
+        }
+        let (last_pct, last_stage, last_message) = &mut self.last;
+        let changed = progress.stage != *last_stage || progress.message != *last_message || (progress.percent - *last_pct).abs() >= self.step;
+        if changed {
+            *last_pct = progress.percent;
+            *last_stage = progress.stage.clone();
+            *last_message = progress.message.clone();
+        }
+        changed
+    }
+}
+
 pub fn make_progress_callback(format: &OutputFormat, command: impl Into<String>, step: u8) -> luatos_flash::ProgressCallback {
     let format_clone = *format;
     let command = command.into();
-    let step = step as f32;
-    // 追踪上次输出的 (percent, stage)，用于步进过滤
-    let state = std::sync::Mutex::new((f32::NEG_INFINITY, String::new()));
+    let gate = std::sync::Mutex::new(ProgressGate::new(step));
     Box::new(move |p| {
-        let should_emit = {
-            let mut s = state.lock().unwrap();
-            let (last_pct, last_stage) = &mut *s;
-            if p.done || p.error {
-                // 完成/错误事件始终输出
-                true
-            } else {
-                let stage_changed = p.stage != *last_stage;
-                let pct_step_reached = (p.percent - *last_pct).abs() >= step;
-                if stage_changed || pct_step_reached {
-                    *last_pct = p.percent;
-                    *last_stage = p.stage.clone();
-                    true
-                } else {
-                    false
-                }
-            }
-        };
-        if should_emit {
-            if let Err(e) = event::emit_flash_progress(&format_clone, &command, p) {
-                log::warn!("输出进度事件失败: {e}");
-            }
+        if !gate.lock().unwrap().accept(p) {
+            return;
+        }
+        if let Err(e) = event::emit_flash_progress(&format_clone, &command, p) {
+            log::warn!("输出进度事件失败: {e}");
         }
     })
 }
@@ -1711,6 +1727,23 @@ pub fn print_script_result(format: &OutputFormat) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use luatos_flash::raw::RawChip;
+
+    /// 同一百分比下的不同提示必须都输出；重复的同一条只输出一次；步进过滤不受影响。
+    #[test]
+    fn progress_gate_emits_new_messages_at_the_same_percent() {
+        let mut gate = ProgressGate::new(10);
+        let info = |message: &str| luatos_flash::FlashProgress::info("F101", 0.0, message);
+        let prompt = "无控制器：请按住 FEL 触点，再手动 EN 复位或断电重新上电；检测到 1F3A:EFE8 后本工具会提示松开 FEL";
+        assert!(gate.accept(&info("更新 Bootloader（flash bootloader 显式更新）")), "第一条必须输出");
+        assert!(gate.accept(&info(prompt)), "同一百分比的新提示也必须输出（否则 FEL 人工提示被吞）");
+        assert!(!gate.accept(&info(prompt)), "重复的同一条不再输出");
+
+        // 原有的步进过滤不能因此放宽：文本相同、步进不足时仍然压掉。
+        let writing = |pct: f32| luatos_flash::FlashProgress::info("F101", pct, "写入 Bootloader");
+        assert!(gate.accept(&writing(10.0)), "步进达到 10% 必须输出");
+        assert!(!gate.accept(&writing(15.0)), "文本与阶段都没变、步进不足：不输出");
+        assert!(gate.accept(&writing(20.0)), "步进再次达标：输出");
+    }
 
     #[test]
     fn dump_只允许_bk7258_且在开串口前拒绝其余芯片族() {

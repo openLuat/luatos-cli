@@ -192,19 +192,25 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
     let fel_result = session.flash_bootloader_via_fel(image);
     let nor_write = session.nor_write();
     fel_result.map_err(|error| {
-        let note = match classify(&error) {
+        // `hint`：FEL 访问本身失败时最可能的原因是触点没松开（见 `FEL_RELEASE_HINT`）。
+        let (note, hint) = match classify(&error) {
             // 主机侧校验（包/镜像结构）：硬件根本没被碰。
-            Fallback::Abort => Some(HOST_REJECTED_NO_WRITE.to_string()),
+            Fallback::Abort => (Some(HOST_REJECTED_NO_WRITE.to_string()), false),
             // 还没开始擦写（用户取消、探测/进入 FEL 失败）：NOR 里的 Bootloader 没被动过。
-            Fallback::Fel if nor_write == NorWrite::NotStarted => None,
+            Fallback::Fel if nor_write == NorWrite::NotStarted => (None, true),
             // 写完之后的松弛失败（例如松开 FEL 触点失败）：NOR 里已经是新 Bootloader。
-            Fallback::Fel if nor_write == NorWrite::Completed => Some(BOOTLOADER_WRITTEN_NO_UART.to_string()),
+            Fallback::Fel if nor_write == NorWrite::Completed => (Some(BOOTLOADER_WRITTEN_NO_UART.to_string()), false),
             // 擦写过程中失败：两条通道都没能完成更新，NOR 里的 Bootloader 可能不完整。
-            Fallback::Fel => Some(both_channels_failed_note(uart_attempted, uart_write_failed)),
+            Fallback::Fel => (Some(both_channels_failed_note(uart_attempted, uart_write_failed)), true),
         };
-        match note {
+        let error = match note {
             Some(note) => error.context(note),
             None => error,
+        };
+        if hint {
+            error.context(FEL_RELEASE_HINT)
+        } else {
+            error
         }
     })?;
     if session.target_port().is_empty() {
@@ -225,6 +231,9 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
         readback_verified: true,
     })
 }
+
+/// FEL 访问失败时最可能的补救办法：触点没松开，NOR 片选被短路，读回全是 0。
+const FEL_RELEASE_HINT: &str = "若刚通过人工方式进入 FEL，请先松开 FEL 触点再重试：FEL 会短路 NOR 片选，JEDEC ID 会读成 0x000000";
 
 /// 主机侧校验失败：镜像/包有问题，硬件没有被碰。
 const HOST_REJECTED_NO_WRITE: &str = "F101 Bootloader 未写入任何字节：固件包/镜像校验未通过，设备没有被改动";

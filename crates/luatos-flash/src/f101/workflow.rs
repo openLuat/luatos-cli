@@ -1332,7 +1332,10 @@ impl Session<'_> {
         let manual = self.controller.is_none();
 
         match self.probe_fel(selector.as_deref())? {
-            FelProbe::Present => self.emit(0.0, "已枚举到 F101 FEL 设备：直接写入 Bootloader"),
+            FelProbe::Present => self.emit(
+                0.0,
+                "已枚举到 F101 FEL 设备：现在访问 SPI NOR 写 Bootloader（FEL 会短路 NOR 片选，若读写失败请先松开 FEL 触点）",
+            ),
             FelProbe::Missing | FelProbe::NotReady(_) => {
                 if manual {
                     self.emit(0.0, PROMPT_FEL_MANUAL_ENTER);
@@ -2986,6 +2989,69 @@ mod tests {
         assert!(!text.contains("按住 FEL 上电"), "{text}");
         let state = backend.log.borrow();
         assert!(state.bootloader_flashes.is_empty(), "取消时还没有写 NOR");
+    }
+
+    /// 板子已经停在 FEL 里：必须提示正在访问 NOR、若失败先松开 FEL 触点。
+    #[test]
+    fn fel_already_present_warns_about_nor_chip_select() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        // 省略目标串口 → 只走 FEL；`probe_default` 默认就是 Present，等价于板子已停在 FEL 里。
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, log) = progress_log();
+        let cancel = backend.cancel();
+        let options = F101Options {
+            port: String::new(),
+            ..options(Some("COM15"))
+        };
+        let report = execute(
+            &mut backend,
+            F101Request::BootloaderOnly,
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("FEL 已在位时可以直接写 Bootloader");
+
+        let messages = messages(&log);
+        assert!(
+            messages.iter().any(|message| message.contains("松开 FEL")),
+            "FEL 已在位也必须提示松开触点（FEL 会短路 NOR 片选）：{messages:?}"
+        );
+        assert_eq!(backend.log.borrow().bootloader_flashes.len(), 1);
+        assert_eq!(report.bootloader_update.unwrap().channel, BootloaderChannel::Fel);
+    }
+
+    /// FEL 写入失败：错误里要点明「确认 FEL 触点已松开」，同时保留原有的 NOR 告警。
+    #[test]
+    fn fel_write_failure_hints_to_release_fel() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        backend.log.borrow_mut().fail_fel = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let options = F101Options {
+            port: String::new(),
+            ..options(Some("COM15"))
+        };
+        let error = execute(
+            &mut backend,
+            F101Request::BootloaderOnly,
+            &fixture.package,
+            &mut archive,
+            &options,
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("FEL 写入失败必须报错");
+
+        let text = format!("{error:#}");
+        assert!(text.contains("松开 FEL"), "必须提示检查触点：{text}");
+        assert!(text.contains("短路 NOR 片选"), "{text}");
+        assert!(text.contains("设备可能已无法从 NOR 启动"), "原有的 NOR 告警不能丢：{text}");
     }
 
     /// FEL 通道的主机侧校验失败：直接报错，不把责任甩给 NOR。
