@@ -1,5 +1,6 @@
 //! F101 Bootloader 更新：判定、失败分类与 UART→FEL 编排。
 
+use anyhow::{Context, Result};
 use luatos_soc::F101Package;
 
 use crate::f101::uart::{partition_id, HelloInfo, HostRejected, PartitionInfo};
@@ -138,6 +139,79 @@ pub fn unauthorized_message(reason: &UpdateReason) -> String {
         "F101 需要更新 Bootloader（{}）：加 --update-bootloader 授权更新（先 UART 维护写，失败自动降级 FEL），或改用 `flash bootloader`",
         describe(reason)
     )
+}
+
+/// 更新 Bootloader：UART 维护写优先，失败降级 FEL；成功后回连并重新判定。
+///
+/// `NoLoader`（或没有目标串口）时没有可用的 UART 会话，直接从 FEL 探测开始。
+pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &UpdateReason, image: &[u8]) -> Result<UpdateOutcome> {
+    session.emit(0.0, &format!("更新 Bootloader（{}）", describe(reason)));
+    // 两条通道都失败时的措辞要如实区分「试过 UART」与「根本没有 UART 会话」。
+    let uart_attempted = session.loader.is_some();
+    let mut uart_write_failed = false;
+
+    if session.loader.is_some() {
+        match session.write_bootloader_over_uart(image) {
+            Ok(_) => {
+                session.emit(0.0, "Bootloader 已通过 UART 维护写更新，重新握手核对");
+                match session.reenter_loader() {
+                    Ok(()) => {
+                        if let Some(still) = session.reassess()? {
+                            anyhow::bail!("UART 更新 Bootloader 后加载器仍不满足要求（{}）：不再二次写入，请人工检查设备", describe(&still));
+                        }
+                        return Ok(UpdateOutcome {
+                            channel: BootloaderChannel::Uart,
+                            readback_verified: true,
+                        });
+                    }
+                    Err(error) => {
+                        session.emit(0.0, &format!("UART 更新后重新握手失败（{error:#}），降级到 FEL"));
+                    }
+                }
+            }
+            Err(error) => match classify(&error) {
+                Fallback::Abort => {
+                    return Err(error.context("F101 Bootloader 主机侧校验失败：未写入任何字节，也不降级 FEL"));
+                }
+                Fallback::Fel => {
+                    uart_write_failed = true;
+                    session.emit(0.0, &format!("UART 维护写 Bootloader 失败（{error:#}），降级到 FEL"));
+                }
+            },
+        }
+    }
+
+    session
+        .flash_bootloader_via_fel(image)
+        .map_err(|error| error.context(both_channels_failed_note(uart_attempted, uart_write_failed)))?;
+    if session.config.port.is_empty() {
+        // 没有目标串口：无法回连核对，FEL 的整包读回 SHA-256 就是唯一证据。
+        return Ok(UpdateOutcome {
+            channel: BootloaderChannel::Fel,
+            readback_verified: true,
+        });
+    }
+    session.reenter_loader().context("FEL 更新 Bootloader 后重新握手失败")?;
+    if let Some(still) = session.reassess()? {
+        anyhow::bail!("FEL 更新 Bootloader 后加载器仍不满足要求（{}）：不再二次写入，请人工检查设备", describe(&still));
+    }
+    Ok(UpdateOutcome {
+        channel: BootloaderChannel::Fel,
+        readback_verified: true,
+    })
+}
+
+/// 两条通道都失败时的收尾说明：必须点明设备可能已经无法从 NOR 启动。
+///
+/// 试过 UART 与根本没有 UART 会话不能混为一谈，`uart_write_failed` 再区分
+/// 「维护写失败」与「维护写成功但回连失败」。
+fn both_channels_failed_note(uart_attempted: bool, uart_write_failed: bool) -> String {
+    let what = match (uart_attempted, uart_write_failed) {
+        (true, true) => "UART 维护写与 FEL 均未成功",
+        (true, false) => "UART 维护写之后回连失败，FEL 也未成功",
+        (false, _) => "没有可用的 UART 会话，FEL 更新未成功",
+    };
+    format!("{what}：设备可能已无法从 NOR 启动，需要按住 FEL 上电")
 }
 
 #[cfg(test)]
