@@ -571,8 +571,8 @@ pub trait LoaderSession {
     fn rts_reset(&mut self, pulse: Duration) -> Result<()>;
     /// 丢弃复位前的控制台内容，确保启动标记只可能来自本次启动。
     fn clear_console(&mut self);
-    /// 等待启动标记。
-    fn wait_for_boot(&mut self, expected_source: &str, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers>;
+    /// 等待启动标记（`console_baud` 是固件包声明的应用控制台速率）。
+    fn wait_for_boot(&mut self, expected_source: &str, console_baud: u32, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers>;
     /// 查询 `PARTINFO`。
     fn partinfo(&mut self) -> Result<Vec<PartitionInfo>>;
     /// 通过 UART 维护写更新 Bootloader。
@@ -641,8 +641,8 @@ impl LoaderSession for UartLoader<SerialLink> {
         self.take_console();
     }
 
-    fn wait_for_boot(&mut self, expected_source: &str, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
-        UartLoader::wait_for_boot(self, expected_source, timeout, cancel)
+    fn wait_for_boot(&mut self, expected_source: &str, console_baud: u32, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
+        UartLoader::wait_for_boot(self, expected_source, console_baud, timeout, cancel)
     }
 
     fn partinfo(&mut self) -> Result<Vec<PartitionInfo>> {
@@ -1536,8 +1536,10 @@ impl Session<'_> {
             self.emit(0.0, PROMPT_BOOT_MANUAL_RESET);
             ResetSource::Manual
         };
+        let console_baud = self.package.log_baud();
+        self.emit(0.0, &format!("按固件包声明的控制台速率 {console_baud} 监听启动日志"));
         let markers = loader
-            .wait_for_boot(&source, self.config.boot_timeout, &self.cancel)
+            .wait_for_boot(&source, console_baud, self.config.boot_timeout, &self.cancel)
             .with_context(|| format!("等待 F101 启动标记失败（source={source}）"))?;
         self.emit(
             100.0,
@@ -1690,6 +1692,15 @@ mod tests {
         /// 新 SDK 的包只是没有这个文件）；`source_id` 决定 app 镜像里是否带
         /// `F101_CSDK_BOOT … source=` 启动行。
         fn build(names: &[&str], source_id: Option<&str>, chip_type: &str, script_embedded: bool) -> Self {
+            Self::build_with_log_br(names, source_id, chip_type, script_embedded, DEFAULT_BAUD)
+        }
+
+        /// 固件包声明自己的应用控制台速率（新 SDK 的 101 包把 `user.log_br` 设成 6000000）。
+        fn with_log_br(log_br: u32) -> Self {
+            Self::build_with_log_br(&["bootloader", "app", "script"], Some(SOURCE_ID), "f101s3", true, log_br)
+        }
+
+        fn build_with_log_br(names: &[&str], source_id: Option<&str>, chip_type: &str, script_embedded: bool, log_br: u32) -> Self {
             let bootloader = egon_bootloader();
             let mut app = vec![0x11u8; 8192];
             if let Some(source) = source_id {
@@ -1717,7 +1728,7 @@ mod tests {
                 "rom": {"file": "app.img"},
                 "script": {"file": "script.bin", "lua": "5.3", "bitw": 64, "use-luac": true, "use-debug": true},
                 "download": {"bl_addr": "0", "app_addr": "20000", "script_addr": "3A0000"},
-                "user": {"log_br": "115200", "type": "soc"},
+                "user": {"log_br": log_br.to_string(), "type": "soc"},
             });
 
             let file = tempfile::NamedTempFile::new().unwrap();
@@ -1906,6 +1917,8 @@ mod tests {
         erases: Vec<String>,
         resets: usize,
         boot_waits: Vec<String>,
+        /// 等待启动标记时使用的控制台速率（必须等于固件包的 `user.log_br`）。
+        console_bauds: Vec<u32>,
         fel_probes: usize,
         bootloader_flashes: Vec<Vec<u8>>,
         /// UART 维护写 Bootloader 的镜像记录。
@@ -2199,11 +2212,12 @@ mod tests {
 
         fn clear_console(&mut self) {}
 
-        fn wait_for_boot(&mut self, expected_source: &str, _timeout: Duration, _cancel: &AtomicBool) -> Result<BootMarkers> {
+        fn wait_for_boot(&mut self, expected_source: &str, console_baud: u32, _timeout: Duration, _cancel: &AtomicBool) -> Result<BootMarkers> {
             self.check_session()?;
             {
                 let mut log = self.log.borrow_mut();
                 log.boot_waits.push(expected_source.to_string());
+                log.console_bauds.push(console_baud);
                 log.events.push(format!("boot@{}", self.session_id));
             }
             Ok(BootMarkers {
@@ -3586,6 +3600,31 @@ mod tests {
         assert!(text.contains("1F3A:EFE8"), "{text}");
         assert!(text.contains("PD5"), "{text}");
         assert!(backend.log.borrow().writes.is_empty());
+    }
+
+    /// 启动日志按固件包声明的 `user.log_br` 监听，不再硬编码 115200。
+    #[test]
+    fn boot_markers_are_listened_at_the_package_log_baud() {
+        let fixture = Fixture::with_log_br(6_000_000);
+        assert_eq!(fixture.package.log_baud(), 6_000_000, "夹具包声明 6 Mbps 应用控制台");
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("启动证据不能因为速率不对而失败");
+
+        assert_eq!(report.boot.expect("run 必须有启动证据").reset, ResetSource::Device);
+        let state = backend.log.borrow();
+        assert_eq!(state.console_bauds, vec![6_000_000], "必须用包内声明的控制台速率监听启动日志");
     }
 
     // ─── 复位来源 ───

@@ -809,7 +809,7 @@ impl<L: UartLink> UartLoader<L> {
         if baud == DEFAULT_BAUD {
             ensure!(
                 self.baud == DEFAULT_BAUD,
-                "设备不接受用 BAUD 命令切回 115200：请复位后重新握手（wait_for_boot 会先切回 115200）"
+                "设备不接受用 BAUD 命令切回 115200：请复位后重新握手（wait_for_boot 会先切到固件包声明的控制台速率）"
             );
             return Ok(());
         }
@@ -843,9 +843,27 @@ impl<L: UartLink> UartLoader<L> {
         Ok(())
     }
 
+    /// 把主机侧切到固件包声明的控制台速率，准备监听启动日志。
+    ///
+    /// loader 复位后自己回到 115200，但**应用**的控制台按 `info.json` 的 `user.log_br` 打印
+    /// 启动行与就绪证据：只有切到那个速率才看得懂日志，用 115200 只会收到乱码。
+    fn switch_console_baud(&mut self, console_baud: u32) -> Result<()> {
+        if self.baud == console_baud {
+            return Ok(());
+        }
+        self.link
+            .set_baud(console_baud)
+            .with_context(|| format!("切换控制台速率到 {console_baud} 失败（固件包 info.json 的 user.log_br）"))?;
+        self.baud = console_baud;
+        self.pending.clear();
+        Ok(())
+    }
+
     /// 同一条 UART 上的 RTS→RESET 复位（不重开串口、不发 `RESET` 帧）。
     ///
-    /// 先把主机侧切回 115200：设备复位后永远不会回到高速档，启动日志也只在这个速率上输出。
+    /// 先把主机侧切回 115200：loader 复位后就在这个速率上，协议命令必须用它。
+    /// 但**应用**的控制台按固件包的 `user.log_br` 输出日志（新 SDK 的 101 包是 6000000），
+    /// 所以监听启动日志前还要再切到那个速率，见 [`Self::wait_for_boot`]。
     /// 物理复位让会话缓存（[`Self::hello_info`]）失效：pulse 之后若要再发协议命令，必须重新
     /// `HELLO`；`wait_for_boot` 只读控制台日志，因此启动验证不需要重新握手。
     /// 随后只 pulse 一次 RTS——复位是物理动作，重试反而会把设备按在复位里。
@@ -1057,20 +1075,21 @@ impl<L: UartLink> UartLoader<L> {
         self.restore_default_baud()
     }
 
-    /// 软件复位并在同一条 UART 上等待启动标记。
-    pub fn reset_and_wait_boot(&mut self, expected_source: &str, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
+    /// 软件复位并在同一条 UART 上等待启动标记（`console_baud` 见 [`Self::wait_for_boot`]）。
+    pub fn reset_and_wait_boot(&mut self, expected_source: &str, console_baud: u32, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
         self.software_reset()?;
-        self.wait_for_boot(expected_source, timeout, cancel)
+        self.wait_for_boot(expected_source, console_baud, timeout, cancel)
     }
 
     /// 等待启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<expected_source>` 与就绪证据：
     /// 显式标记 `F101_UART_READY`/`F101_CSDK_READY`，或 LuatOS 主流程版本行 `LuatOS@<型号>`。
     ///
-    /// 先把主机侧速率切回 115200（设备提交/复位后就在这个速率上输出日志），
+    /// 先把主机侧速率切到固件包声明的控制台速率 `console_baud`（`info.json` 的 `user.log_br`；
+    /// loader 复位后回到 115200，但应用按这个速率输出日志），
     /// 再在同一条 UART 上收集文本；`source=` 与期望构建不一致时立即报错，
     /// 不把「加载器接受跳转」当成「应用已经运行」。就绪证据必须出现在启动行之后。
-    pub fn wait_for_boot(&mut self, expected_source: &str, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
-        self.restore_default_baud()?;
+    pub fn wait_for_boot(&mut self, expected_source: &str, console_baud: u32, timeout: Duration, cancel: &AtomicBool) -> Result<BootMarkers> {
+        self.switch_console_baud(console_baud)?;
         let deadline = Instant::now() + timeout;
         let mut scan_from = 0usize;
         let mut boot: Option<(String, usize)> = None;
@@ -2908,7 +2927,7 @@ mod tests {
         assert_eq!(loader.link().count(CMD_RESET), 0);
     }
 
-    /// RTS 复位不依赖设备能力：必须先切回 115200（日志永远在这个速率上输出）再 pulse 一次，
+    /// RTS 复位不依赖设备能力：必须先切回 115200（loader 复位后就在这个速率上）再 pulse 一次，
     /// 且复位会让会话缓存失效——不是设备 `RESET`，两者不能混计。
     #[test]
     fn rts_reset_restores_default_baud_and_pulses_once() {
@@ -2932,7 +2951,7 @@ mod tests {
         let mut loader = loader_with(fake);
         loader.hello().unwrap();
         loader.select_baud(MID_BAUD).unwrap();
-        let markers = loader.wait_for_boot("f101-build-42", Duration::from_millis(200), &no_cancel()).unwrap();
+        let markers = loader.wait_for_boot("f101-build-42", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
         assert_eq!(
             markers,
             BootMarkers {
@@ -2940,8 +2959,28 @@ mod tests {
                 ready: true
             }
         );
-        assert_eq!(loader.current_baud(), DEFAULT_BAUD, "监听启动日志前必须切回 115200");
-        assert_eq!(loader.link().set_baud_calls.last().copied(), Some(DEFAULT_BAUD));
+        assert_eq!(loader.current_baud(), DEFAULT_BAUD, "监听启动日志前切到传入的控制台速率");
+        assert_eq!(loader.link().set_baud_calls.last().copied(), Some(DEFAULT_BAUD), "必须真的切到传入速率");
+    }
+
+    /// 监听启动日志必须切到固件包声明的控制台速率（新 SDK 的 101 包是 6000000）。
+    #[test]
+    fn wait_for_boot_switches_to_the_console_baud() {
+        let mut fake = FakeLoader::new();
+        fake.inject(
+            b"
+F101_CSDK_BOOT board=air8609 model=F101S4 source=log-baud-build
+I/main LuatOS@air8609 base 26.04 bsp V1001 64bit
+",
+        );
+        let mut loader = loader_with(fake);
+        loader.hello().unwrap();
+        loader.select_baud(MID_BAUD).unwrap();
+        let markers = loader.wait_for_boot("log-baud-build", FAST_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
+        assert_eq!(markers.boot_source, "log-baud-build");
+        assert!(markers.ready, "版本行就是就绪证据");
+        assert_eq!(loader.current_baud(), FAST_BAUD, "必须切到包内声明的控制台速率");
+        assert_eq!(loader.link().set_baud_calls.last().copied(), Some(FAST_BAUD));
     }
 
     #[test]
@@ -2949,7 +2988,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_BOOT profile=101 source=older-build\r\nF101_UART_READY\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(200), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("expected-build", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("source 不匹配"), "{err}");
         assert!(err.contains("older-build"), "{err}");
     }
@@ -2957,11 +2999,11 @@ mod tests {
     #[test]
     fn wait_for_boot_times_out_and_honours_cancel() {
         let mut loader = loader_with(FakeLoader::new());
-        let err = format!("{:#}", loader.wait_for_boot("build", Duration::from_millis(30), &no_cancel()).unwrap_err());
+        let err = format!("{:#}", loader.wait_for_boot("build", DEFAULT_BAUD, Duration::from_millis(30), &no_cancel()).unwrap_err());
         assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
 
         let cancel = AtomicBool::new(true);
-        let err = format!("{:#}", loader.wait_for_boot("build", Duration::from_millis(30), &cancel).unwrap_err());
+        let err = format!("{:#}", loader.wait_for_boot("build", DEFAULT_BAUD, Duration::from_millis(30), &cancel).unwrap_err());
         assert!(err.contains("用户取消"), "{err}");
     }
 
@@ -2973,7 +3015,7 @@ mod tests {
         fake.inject(b"F101_BOOT profile=101 source=cross-chunk");
         fake.inject(b" F101_UART_READY");
         let mut loader = loader_with(fake);
-        let markers = loader.wait_for_boot("cross-chunk", Duration::from_millis(200), &no_cancel()).unwrap();
+        let markers = loader.wait_for_boot("cross-chunk", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
         assert_eq!(markers.boot_source, "cross-chunk");
         assert!(markers.ready);
     }
@@ -2986,7 +3028,7 @@ mod tests {
         let mut loader = loader_with(fake);
         loader.hello().unwrap();
         loader.select_baud(MID_BAUD).unwrap();
-        let markers = loader.wait_for_boot("csdk-build-7", Duration::from_millis(200), &no_cancel()).unwrap();
+        let markers = loader.wait_for_boot("csdk-build-7", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
         assert_eq!(
             markers,
             BootMarkers {
@@ -2994,7 +3036,7 @@ mod tests {
                 ready: true
             }
         );
-        assert_eq!(loader.current_baud(), DEFAULT_BAUD, "监听启动日志前必须切回 115200");
+        assert_eq!(loader.current_baud(), DEFAULT_BAUD, "监听启动日志前切到传入的控制台速率");
     }
 
     /// 新一代标记被多次 read 拆开（包括标记名本身）时仍要拼出 source 与 ready。
@@ -3005,7 +3047,7 @@ mod tests {
         fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=split-build\r\n");
         fake.inject(b"lua ok\r\nF101_CSDK_READY\r\n");
         let mut loader = loader_with(fake);
-        let markers = loader.wait_for_boot("split-build", Duration::from_millis(500), &no_cancel()).unwrap();
+        let markers = loader.wait_for_boot("split-build", DEFAULT_BAUD, Duration::from_millis(500), &no_cancel()).unwrap();
         assert_eq!(markers.boot_source, "split-build");
         assert!(markers.ready);
     }
@@ -3017,7 +3059,7 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_BOOT board=air8607 model=F101S4 source=banner-build\r\nI/main LuatOS@F101S4 base 26.04 bsp V1001 64bit\r\n");
         let mut loader = loader_with(fake);
-        let markers = loader.wait_for_boot("banner-build", Duration::from_millis(200), &no_cancel()).unwrap();
+        let markers = loader.wait_for_boot("banner-build", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
         assert_eq!(markers.boot_source, "banner-build");
         assert!(markers.ready, "LuatOS@ 版本行必须算就绪证据");
     }
@@ -3028,7 +3070,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_BOOT board=air8607 model=F101S4 source=banner-build\r\nxLuatOS@F101S4 base 26.04\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("banner-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("banner-build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("缺少就绪证据"), "{err}");
     }
 
@@ -3038,7 +3083,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"I/main LuatOS@F101S4 base 26.04\r\nF101_CSDK_BOOT board=air8607 model=F101S4 source=banner-build\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("banner-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("banner-build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("缺少就绪证据"), "boot 前的版本行不能当本次证据：{err}");
     }
 
@@ -3048,7 +3096,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=older-csdk-build\r\nF101_CSDK_READY\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(200), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("expected-build", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("source 不匹配"), "{err}");
         assert!(err.contains("older-csdk-build"), "{err}");
     }
@@ -3059,7 +3110,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=only-boot\r\nlua starting at 0x20000\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("only-boot", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("only-boot", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
         assert!(err.contains("only-boot"), "{err}");
         assert!(err.contains("就绪"), "必须说明缺少就绪标记而不是启动行：{err}");
@@ -3071,7 +3125,7 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_READY\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!("{:#}", loader.wait_for_boot("build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err());
         assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
         assert!(err.contains("已捕获就绪证据"), "错误里应说明只看到就绪证据：{err}");
         assert!(err.contains("缺少带 source="), "错误里应说明缺少启动行：{err}");
@@ -3083,7 +3137,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"HELLO source=expected-build\r\nCOMMIT source=expected-build\r\nstarting at 0x20000 source=expected-build\r\nF101_CSDK_READY\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("expected-build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
     }
 
@@ -3093,7 +3150,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_BOOT board=air101\r\nHELLO source=expected-build\r\nF101_CSDK_READY\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("expected-build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
         assert!(!err.contains("已捕获启动行"), "不得把后续行的 source= 当启动行：{err}");
     }
@@ -3104,7 +3164,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_BOOT profile=101\r\nCOMMIT source=expected-build\r\nF101_UART_READY\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("expected-build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("等待 F101 应用启动标记超时"), "{err}");
         assert!(!err.contains("已捕获启动行"), "不得把后续行的 source= 当启动行：{err}");
     }
@@ -3115,7 +3178,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=expected-build\r\nF101_CSDK_READY_FAIL\r\nMY_F101_CSDK_READY\r\nXF101_UART_READY\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("expected-build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("等待 F101 应用启动标记超时"), "形似就绪标记的 token 不能算 ready：{err}");
     }
 
@@ -3125,7 +3191,10 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_READY\r\nF101_CSDK_BOOT board=air101 model=f101s3 source=expected-build\r\n");
         let mut loader = loader_with(fake);
-        let err = format!("{:#}", loader.wait_for_boot("expected-build", Duration::from_millis(50), &no_cancel()).unwrap_err());
+        let err = format!(
+            "{:#}",
+            loader.wait_for_boot("expected-build", DEFAULT_BAUD, Duration::from_millis(50), &no_cancel()).unwrap_err()
+        );
         assert!(err.contains("等待 F101 应用启动标记超时"), "boot 前的 ready 不能当本次证据：{err}");
         assert!(err.contains("缺少就绪证据"), "错误里应指出缺少本次的就绪证据：{err}");
     }
@@ -3144,7 +3213,7 @@ mod tests {
         let scan = loader.scan_markers(0);
         assert!(scan.boot.is_none(), "最新启动行未收全时不得回退到旧 source：{:?}", scan.boot);
         loader.pump().unwrap();
-        let markers = loader.wait_for_boot("new-build", Duration::from_millis(200), &no_cancel()).unwrap();
+        let markers = loader.wait_for_boot("new-build", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
         assert_eq!(markers.boot_source, "new-build");
         assert!(markers.ready);
     }
@@ -3155,7 +3224,7 @@ mod tests {
         let mut fake = FakeLoader::new();
         fake.inject(b"F101_CSDK_BOOT board=air101 model=f101s3 source=mixed-build\r\nlua ok\r\nF101_UART_READY\r\n");
         let mut loader = loader_with(fake);
-        let markers = loader.wait_for_boot("mixed-build", Duration::from_millis(200), &no_cancel()).unwrap();
+        let markers = loader.wait_for_boot("mixed-build", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
         assert_eq!(markers.boot_source, "mixed-build");
         assert!(markers.ready);
     }
@@ -3166,7 +3235,7 @@ mod tests {
         fake.inject(b"F101_BOOT profile=101 source=after-reset\r\nF101_UART_READY\r\n");
         let mut loader = loader_with(fake);
         loader.hello().unwrap();
-        let markers = loader.reset_and_wait_boot("after-reset", Duration::from_millis(200), &no_cancel()).unwrap();
+        let markers = loader.reset_and_wait_boot("after-reset", DEFAULT_BAUD, Duration::from_millis(200), &no_cancel()).unwrap();
         assert!(markers.ready);
         assert_eq!(loader.link().resets, 1);
         assert_eq!(loader.link().count(CMD_RESET), 1);

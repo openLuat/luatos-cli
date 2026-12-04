@@ -34,6 +34,10 @@ pub const F101_FIRMWARE_TYPE: u64 = 101;
 pub const F101_RUN_IMAGES: [&str; 2] = ["bootloader", "app"];
 /// partitions.json 未给出 erase_size 时的缺省擦除块大小（字节）。
 pub const F101_DEFAULT_ERASE_SIZE: u64 = 4096;
+/// 固件包没有声明 `info.json` 的 `user.log_br` 时，应用控制台的日志波特率。
+///
+/// 这是 **F101** 的口径；[`SocInfo::log_baud_rate`] 的 921600 缺省属于别的芯片族。
+pub const F101_DEFAULT_LOG_BAUD: u32 = 115_200;
 
 /// 启动行标记：SDK 把 `F101_CSDK_BOOT board=… model=… source=<id>` 编进 app 镜像的只读段。
 const BOOT_BANNERS: [&[u8]; 2] = [b"F101_CSDK_BOOT", b"F101_BOOT"];
@@ -169,6 +173,8 @@ pub struct F101Package {
     firmware_type: u64,
     flash_size: u32,
     erase_size: u32,
+    /// `info.json` 的 `user.log_br`：应用控制台输出启动日志的波特率（缺省 115200）。
+    log_baud: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     psram: Option<F101Psram>,
     /// `info.json` 的 `script` 段：现场合成 LuaDB 时的镜像名与 VM 参数。
@@ -200,6 +206,7 @@ impl F101Package {
         let partitions = validate_partitions(&layout, flash_size)?;
         validate_script_partition(&info, &partitions)?;
         let (images, source_id) = load_images(&info, &partitions, archive)?;
+        let log_baud = log_baud(&info);
         let script = F101ScriptVm {
             file: info.script.file.clone(),
             bitw: info.script_bitw(),
@@ -211,6 +218,7 @@ impl F101Package {
             firmware_type: layout.firmware_type,
             flash_size,
             erase_size,
+            log_baud,
             psram: layout.psram(),
             script,
             source_id,
@@ -248,6 +256,13 @@ impl F101Package {
     /// 擦除块大小（字节）。
     pub fn erase_size(&self) -> u32 {
         self.erase_size
+    }
+
+    /// 应用控制台的日志波特率（`info.json` 的 `user.log_br`，缺省 [`F101_DEFAULT_LOG_BAUD`]）。
+    ///
+    /// loader 复位后回到 115200，但**应用**按这个速率打印启动行与就绪证据。
+    pub fn log_baud(&self) -> u32 {
+        self.log_baud
     }
 
     /// PSRAM 参数（未声明时为 `None`）。
@@ -320,6 +335,18 @@ impl F101Package {
         verify_image(image, &data)?;
         Ok(data)
     }
+}
+
+/// 应用控制台的日志波特率：取 `info.json` 的 `user.log_br`，缺失或非法时用 [`F101_DEFAULT_LOG_BAUD`]。
+///
+/// 不用 [`SocInfo::log_baud_rate`]：它的缺省 921600 是别的芯片族的口径，F101 缺省是 115200。
+fn log_baud(info: &SocInfo) -> u32 {
+    info.user
+        .as_ref()
+        .and_then(|user| user.log_br.as_deref())
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|baud| *baud > 0)
+        .unwrap_or(F101_DEFAULT_LOG_BAUD)
 }
 
 /// 从 app 镜像里提取启动标记 source：SDK 把 `F101_CSDK_BOOT … source=<id>` 作为一段 C
@@ -837,6 +864,29 @@ mod tests {
         assert!(err.contains("app"), "{err}");
     }
 
+    /// 日志波特率取 `info.json` 的 `user.log_br`；缺失/非法时按 F101 的 115200 缺省（不是 921600）。
+    #[test]
+    fn log_baud_comes_from_user_log_br_with_f101_default() {
+        let files = || fixture_files(&app_image(Some(TEST_SOURCE_ID)), Some(&script_image()), Some(&bootloader_image()));
+        let (_file, package) = fixture();
+        assert_eq!(package.log_baud(), 115_200, "夹具包的 user.log_br 是 115200");
+
+        let mut info = info_json("f101s3");
+        info["user"]["log_br"] = serde_json::json!("6000000");
+        let (_file, package) = load_ok(info, partitions_json(), &files());
+        assert_eq!(package.log_baud(), 6_000_000, "新 SDK 包把 user.log_br 设成 6000000");
+
+        let mut info = info_json("f101s3");
+        info["user"] = serde_json::json!({});
+        let (_file, package) = load_ok(info, partitions_json(), &files());
+        assert_eq!(package.log_baud(), F101_DEFAULT_LOG_BAUD, "没有 user.log_br 时用 F101 的 115200 缺省，不是 921600");
+
+        let mut info = info_json("f101s3");
+        info["user"]["log_br"] = serde_json::json!("not-a-baud");
+        let (_file, package) = load_ok(info, partitions_json(), &files());
+        assert_eq!(package.log_baud(), F101_DEFAULT_LOG_BAUD, "非法值回落缺省");
+    }
+
     /// 分区里没有镜像的角色（kv/littlefs/upgrade）不会被凭空补一个镜像。
     #[test]
     fn only_role_partitions_carry_images() {
@@ -894,6 +944,7 @@ mod tests {
         assert_eq!(package.partition("littlefs").unwrap().end(), 0xFF0000);
         assert_eq!(package.partition("kv").unwrap().end(), 0x1000000);
 
+        assert_eq!(package.log_baud(), 6_000_000, "新 SDK 的 101 包把 info.json 的 user.log_br 设成 6000000");
         let bootloader = package.image_bytes("bootloader", &mut archive).expect("image_bytes");
         assert_eq!(bootloader.len(), 40960);
         assert_eq!(package.image("bootloader").unwrap().bytes, 40960);
