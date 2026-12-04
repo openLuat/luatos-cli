@@ -498,15 +498,14 @@ mod tests {
 
     const REAL_S3_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S3\101\LuatOS-SoC_V1001_F101S3_101.soc";
     const REAL_S4_SOC: &str = r"D:\github\luatos-sdk-f101s3\soc_types\F101S4\101\LuatOS-SoC_V1001_F101S4_101.soc";
-    /// SDK 101 布局（与 `projects/luatos/partitions/101.json` 一致）。
-    const TEST_PARTITIONS: [(&str, u64, u64); 7] = [
+    /// SDK 101 布局（与 `projects/luatos/partitions/101.json` 一致，2026-12-04 起六段）。
+    const TEST_PARTITIONS: [(&str, u64, u64); 6] = [
         ("bootloader", 0x000000, 0x020000),
         ("app", 0x020000, 0x380000),
         ("script", 0x3A0000, 0x380000),
         ("upgrade", 0x720000, 0x500000),
-        ("reserved", 0xC20000, 0x250000),
-        ("kv", 0xE70000, 0x010000),
-        ("littlefs", 0xE80000, 0x180000),
+        ("littlefs", 0xC20000, 0x3D0000),
+        ("kv", 0xFF0000, 0x010000),
     ];
     const TEST_SOURCE_ID: &str = "d456667e940e83a5ac3ee79c1c9767ae3ebc17db61c21525798b203cbd12cdf5";
 
@@ -532,9 +531,9 @@ mod tests {
             "rom": {
                 "file": "app.img",
                 "fs": {
-                    "filesystem": {"offset": "e80000", "size": 1536, "type": "lfs"},
+                    "filesystem": {"offset": "c20000", "size": 3904, "type": "lfs"},
                     "script": {"offset": "3a0000", "size": 3584, "type": "luadb"},
-                    "kv": {"offset": "e70000", "size": 64, "type": "fskv"}
+                    "kv": {"offset": "ff0000", "size": 64, "type": "fskv"}
                 },
                 "version-bsp": "V1001"
             },
@@ -543,7 +542,7 @@ mod tests {
             "user": {"log_br": "115200", "type": "soc"},
             "download": {
                 "bl_addr": "0", "app_addr": "20000", "script_addr": "3a0000",
-                "nvm_addr": "e70000", "fskv_addr": "e70000", "fs_addr": "e80000",
+                "nvm_addr": "ff0000", "fskv_addr": "ff0000", "fs_addr": "c20000",
                 "force_br": "115200"
             },
             "fota": {"full_addr": "720000", "fota_len": "500000"}
@@ -642,16 +641,17 @@ mod tests {
                 size: 0x100_0000
             })
         );
-        assert_eq!(package.partitions().len(), 7);
+        assert_eq!(package.partitions().len(), 6);
         assert_eq!(package.images().len(), 3);
         assert_eq!(package.source_id(), Some(TEST_SOURCE_ID));
         assert_eq!(package.partition("app").unwrap().offset, 0x020000);
-        assert_eq!(package.partition("littlefs").unwrap().end(), 0x1000000);
+        assert_eq!(package.partition("littlefs").unwrap().end(), 0xFF0000);
+        assert_eq!(package.partition("kv").unwrap().end(), 0x1000000, "kv 是 NOR 末尾分区");
         assert_eq!(package.image("app").unwrap().file, "app.img");
         assert_eq!(package.image_by_file("script.bin").unwrap().partition, "script");
         assert_eq!(package.image("bootloader").unwrap().bytes, bootloader_image().len() as u32);
         assert_eq!(package.image("app").unwrap().bytes, app_image(Some(TEST_SOURCE_ID)).len() as u32);
-        assert!(package.image("res").is_none(), "reserved 不是 res，不应有 res 镜像");
+        assert!(package.image("res").is_none(), "角色只有 bootloader/app/script，不应有 res 镜像");
         assert!(package.image("upgrade").is_none());
         package.require_run_images().expect("三镜像齐全");
     }
@@ -837,11 +837,11 @@ mod tests {
         assert!(err.contains("app"), "{err}");
     }
 
-    /// 分区里没有镜像的角色（kv/littlefs/upgrade/reserved）不会被凭空补一个镜像。
+    /// 分区里没有镜像的角色（kv/littlefs/upgrade）不会被凭空补一个镜像。
     #[test]
     fn only_role_partitions_carry_images() {
         let (_file, package) = fixture();
-        for name in ["kv", "littlefs", "upgrade", "reserved"] {
+        for name in ["kv", "littlefs", "upgrade"] {
             assert!(package.image(name).is_none(), "{name} 不应有镜像");
             assert!(package.partition(name).is_some(), "{name} 分区应当存在");
         }
@@ -873,8 +873,8 @@ mod tests {
         assert_eq!(info.download.bl_addr.as_deref(), Some("0"));
         assert_eq!(info.app_addr(), Some(0x020000));
         assert_eq!(info.script_addr(), 0x3A0000);
-        assert_eq!(info.fs_addr(), Some(0xE80000));
-        assert_eq!(info.nvm_addr(), Some(0xE70000));
+        assert_eq!(info.fs_addr(), Some(0xC20000));
+        assert_eq!(info.nvm_addr(), Some(0xFF0000));
 
         let mut archive = SocArchive::open(path).expect("SocArchive::open");
         let package = F101Package::load(&mut archive).expect("F101Package::load");
@@ -882,16 +882,17 @@ mod tests {
         assert_eq!(package.firmware_type(), 101);
         assert_eq!(package.flash_size(), 16 * 1024 * 1024);
         assert_eq!(package.erase_size(), 4096);
-        assert_eq!(package.partitions().len(), 7);
+        assert_eq!(package.partitions().len(), 6);
         assert_eq!(package.images().len(), 2, "SDK 包只有 bootloader/app 两个镜像");
         assert!(package.image("script").is_none(), "脚本分区由刷机工具合成，包内没有镜像");
-        assert!(package.image("res").is_none(), "reserved 不是 res，不应有 res 镜像");
+        assert!(package.image("res").is_none(), "角色只有 bootloader/app/script，不应有 res 镜像");
         package.require_run_images().expect("完整 run 只要求 bootloader/app");
         assert_eq!(package.partition("app").unwrap().offset, 0x020000);
         assert_eq!(package.partition("script").unwrap().offset, 0x3A0000);
-        assert_eq!(package.partition("kv").unwrap().offset, 0xE70000);
-        assert_eq!(package.partition("littlefs").unwrap().offset, 0xE80000);
-        assert_eq!(package.partition("littlefs").unwrap().end(), 0x1000000);
+        assert_eq!(package.partition("kv").unwrap().offset, 0xFF0000);
+        assert_eq!(package.partition("littlefs").unwrap().offset, 0xC20000);
+        assert_eq!(package.partition("littlefs").unwrap().end(), 0xFF0000);
+        assert_eq!(package.partition("kv").unwrap().end(), 0x1000000);
 
         let bootloader = package.image_bytes("bootloader", &mut archive).expect("image_bytes");
         assert_eq!(bootloader.len(), 40960);
