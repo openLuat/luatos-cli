@@ -4,7 +4,7 @@ use anyhow::Result;
 use luatos_soc::F101Package;
 
 use crate::f101::uart::{partition_id, HelloInfo, HostRejected, PartitionInfo};
-use crate::f101::workflow::missing_capabilities;
+use crate::f101::workflow::{missing_capabilities, NorWrite};
 
 /// 需要更新 Bootloader 的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,14 +188,24 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
         }
     }
 
-    // FEL 写入失败：主机侧校验（包/镜像结构）失败时硬件根本没被碰，不能贴 NOR 告警；
-    // 只有设备侧/通信失败才说明两条通道都没能完成更新。
-    session.flash_bootloader_via_fel(image).map_err(|error| {
+    // FEL 通道失败时按「谁的问题」和「NOR 是否已经开始擦写」分流，避免贴假告警。
+    let fel_result = session.flash_bootloader_via_fel(image);
+    let nor_write = session.nor_write();
+    fel_result.map_err(|error| {
         let note = match classify(&error) {
-            Fallback::Abort => HOST_REJECTED_NO_WRITE.to_string(),
-            Fallback::Fel => both_channels_failed_note(uart_attempted, uart_write_failed),
+            // 主机侧校验（包/镜像结构）：硬件根本没被碰。
+            Fallback::Abort => Some(HOST_REJECTED_NO_WRITE.to_string()),
+            // 还没开始擦写（用户取消、探测/进入 FEL 失败）：NOR 里的 Bootloader 没被动过。
+            Fallback::Fel if nor_write == NorWrite::NotStarted => None,
+            // 写完之后的松弛失败（例如松开 FEL 触点失败）：NOR 里已经是新 Bootloader。
+            Fallback::Fel if nor_write == NorWrite::Completed => Some(BOOTLOADER_WRITTEN_NO_UART.to_string()),
+            // 擦写过程中失败：两条通道都没能完成更新，NOR 里的 Bootloader 可能不完整。
+            Fallback::Fel => Some(both_channels_failed_note(uart_attempted, uart_write_failed)),
         };
-        error.context(note)
+        match note {
+            Some(note) => error.context(note),
+            None => error,
+        }
     })?;
     if session.target_port().is_empty() {
         // 没有目标串口：无法回连核对，FEL 的整包读回 SHA-256 就是唯一证据。
@@ -365,8 +375,16 @@ mod tests {
     }
 
     #[test]
-    fn unauthorized_message_names_the_flag() {
-        let message = unauthorized_message(&UpdateReason::NoLoader);
-        assert!(message.contains("--update-bootloader"), "{message}");
+    fn unauthorized_message_names_the_flag_and_the_available_channel() {
+        // 没有串口加载器会话：不能许诺「先 UART 维护写」。
+        let no_loader = unauthorized_message(&UpdateReason::NoLoader);
+        assert!(no_loader.contains("--update-bootloader"), "{no_loader}");
+        assert!(no_loader.contains("直接走 USB FEL"), "{no_loader}");
+        assert!(!no_loader.contains("先 UART 维护写"), "没有会话就不能许诺先走 UART：{no_loader}");
+
+        // 有能力/布局触发时仍有 UART 会话可试，提示必须说明先走维护写。
+        let layout = unauthorized_message(&UpdateReason::LayoutMismatch(Vec::new()));
+        assert!(layout.contains("先 UART 维护写"), "{layout}");
+        assert!(!layout.contains("直接走 USB FEL"), "{layout}");
     }
 }

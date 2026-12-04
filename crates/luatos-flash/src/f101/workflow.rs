@@ -863,6 +863,7 @@ pub fn execute(
         controller,
         loader: None,
         hello: None,
+        nor_write: NorWrite::NotStarted,
         report: &mut report,
     };
     let outcome = session.drive();
@@ -1008,7 +1009,20 @@ pub(crate) struct Session<'a> {
     /// 当前可用的串口加载器会话（`None` 表示还没有会话可走 UART）。
     pub(crate) loader: Option<Box<dyn LoaderSession>>,
     hello: Option<HelloInfo>,
+    /// FEL 通道的 NOR 写入进度（只被 Bootloader 更新器读取）。
+    nor_write: NorWrite,
     report: &'a mut F101Report,
+}
+
+/// FEL 通道的 NOR 写入进度：决定失败时能不能说「设备可能已无法从 NOR 启动」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NorWrite {
+    /// 还没开始擦写：用户取消、探测/进入 FEL 失败都属这一档。
+    NotStarted,
+    /// 已发出擦写：失败时无法确定 NOR 里是什么内容。
+    Started,
+    /// 写入并整包读回校验完成。
+    Completed,
 }
 
 /// 一次对 FEL 探测的结论。
@@ -1247,6 +1261,11 @@ impl Session<'_> {
         });
     }
 
+    /// FEL 通道的 NOR 写入进度（`bootloader` 用它判断失败时能不能说 NOR 可能坏了）。
+    pub(crate) fn nor_write(&self) -> NorWrite {
+        self.nor_write
+    }
+
     /// 目标串口（`bootloader` 判断「能不能回连核对」时只读这一项）。
     pub(crate) fn target_port(&self) -> &str {
         &self.config.port
@@ -1342,10 +1361,13 @@ impl Session<'_> {
         }
 
         self.emit(0.0, "FEL 在线：只更新 Bootloader（其他分区零写入），写完读回整包核对 SHA-256");
+        // 从这里开始 NOR 可能已被擦写：之后的失败不能再声称「设备没被碰」。
+        self.nor_write = NorWrite::Started;
         let identity = self
             .backend
             .flash_bootloader(self.package, image, selector.as_deref(), self.on_progress, Arc::clone(&self.cancel))
             .context("通过 FEL 更新 F101 Bootloader 失败")?;
+        self.nor_write = NorWrite::Completed;
         self.report.bootloader_updated = true;
         self.report.bootloader_readback_verified = true;
         self.report.fel = Some(FelRecord {
@@ -1891,6 +1913,8 @@ mod tests {
         fail_fel: bool,
         /// FEL 烧录被主机侧校验拒绝（镜像结构非法之类）。
         reject_fel: bool,
+        /// 探测 FEL 时置位取消标志（模拟用户在等 FEL 时按了 Ctrl-C）。
+        cancel_on_fel_probe: bool,
         /// 逐次探测的应答；用完按 `probe_default` 应答。
         probes: VecDeque<ProbeOutcome>,
         /// 队列空时的默认探测应答。
@@ -1997,6 +2021,9 @@ mod tests {
         fn fel_present(&mut self, _selector: Option<&str>) -> Result<bool> {
             let mut log = self.log.borrow_mut();
             log.fel_probes += 1;
+            if log.cancel_on_fel_probe {
+                log.cancel.store(true, Ordering::Relaxed);
+            }
             let outcome = log.probes.pop_front().unwrap_or(log.probe_default);
             match outcome {
                 ProbeOutcome::Present => Ok(true),
@@ -2916,6 +2943,35 @@ mod tests {
         assert!(state.bootloader_maintenance.is_empty(), "没有触发时不得尝试 UART 维护写");
         assert!(state.bootloader_flashes.is_empty(), "没有触发时不得访问 FEL");
         assert_eq!(partitions(&state), vec!["app", "script"], "分区写入照常进行");
+    }
+
+    /// 用户在 FEL 阶段取消：只说「用户取消」，不得声称设备可能无法从 NOR 启动。
+    #[test]
+    fn cancel_during_fel_does_not_blame_nor_boot() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![stale_loader().fail_bootloader_maintenance()]);
+        // 没有控制器 → 人工等 FEL；探测时置位取消标志，等价于用户此时按了 Ctrl-C。
+        backend.log.borrow_mut().probe_default = ProbeOutcome::Missing;
+        backend.log.borrow_mut().cancel_on_fel_probe = true;
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let error = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &authorized_options(None),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect_err("取消必须报错");
+        let text = format!("{error:#}");
+        assert!(text.contains("用户取消"), "{text}");
+        assert!(!text.contains("设备可能已无法从 NOR 启动"), "取消不是 NOR 故障，不能这么报：{text}");
+        assert!(!text.contains("按住 FEL 上电"), "{text}");
+        let state = backend.log.borrow();
+        assert!(state.bootloader_flashes.is_empty(), "取消时还没有写 NOR");
     }
 
     /// FEL 通道的主机侧校验失败：直接报错，不把责任甩给 NOR。
