@@ -88,7 +88,7 @@ luatos-cli flash run --soc firmware.soc --port COM10 --clear-kv
 - **Air8000 / Air780EPM**:支持自动重启进入 USB 下载模式,直接 `--port auto` 即可;
 - **Air6208 (XT804)**:全量刷机与脚本更新分两步(见下一节);
 - **Air8609W (D126)**:USB 烧录,按住 BOOT 上电进入升级模式,`--port` 可填 `auto` 或 USB 选择器(如 `1:2-4-2`);
-- **F101S3 / F101S4 (101 分区包)**:默认按提示人工复位;把串口 **RTS 接 RESET(RESET 低有效已由 2026-12-01 COM38 实测确认)、DTR 不接** 后可加 `--rts-reset` 自动复位(默认脉宽 100 ms,`--rts-reset-ms` 可调),或用 `--control-port` 接光耦控制器。S3/S4 的完整 `flash run` 写 app(带 `--script` 时再写 script);当前 SDK 的包不含脚本镜像,脚本分区由 `--script` 现场合成 LuaDB 写入(不带 `--script` 时 run 只写 app、保留设备现有脚本,`flash script` 则要求 `--script`/`--bin`);`res` 只能由库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写入并需要维护能力,CLI 没有写 res 的入口、也不会更新/补写旧包 res(`flash-res` 仍不支持);S4 还需要设备已装兼容 Bootloader(`flash bootloader` 只支持 S3)。
+- **F101S3 / F101S4 (101 分区包)**:默认按提示人工复位;把串口 **RTS 接 RESET(RESET 低有效已由 2026-12-01 COM38 实测确认)、DTR 不接** 后可加 `--rts-reset` 自动复位(默认脉宽 100 ms,`--rts-reset-ms` 可调),或用 `--control-port` 接光耦控制器。S3/S4 完全同构:同一套六段布局(没有 `reserved`)、同一份 Bootloader、同一条更新流程;完整 `flash run` 写 app(带 `--script` 时再写 script);当前 SDK 的包不含脚本镜像,脚本分区由 `--script` 现场合成 LuaDB 写入(不带 `--script` 时 run 只写 app、保留设备现有脚本,`flash script` 则要求 `--script`/`--bin`);`res` 只能由库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写入并需要维护能力,workflow 与 CLI 都没有写 res 的入口(`flash-res` 仍不支持)。握手成功后工具会一次性全量比对设备分区表,发现 Bootloader 与包不一致(或缺能力)时需要 `--update-bootloader` 授权:先走 UART 维护写,设备侧失败再降级 USB FEL;`flash bootloader` 走同一条流程(给 `--port` 先走 UART,省略则只走 FEL),两个型号都支持。
 
 ## 只更新脚本(开发期最常用)
 
@@ -289,9 +289,9 @@ JSON 输出为统一信封 `{ "status": "ok", "command": "...", "data": { ... } 
 | EC618 / Air780E / Air780EG | EC618 | ✅ | ✅ | — | ✅ | 二进制 | — | ✅ |
 | Air724UG | RDA8910 | ✅ | ✅ | — | ✅ | 二进制 | — | — |
 | Air8609W(D126) | D126 | ✅(USB) | ✅ | ✅ | ✅ | 文本 | 分区读回 | — |
-| F101S3 / F101S4 | F101 | ✅(S3: USB FEL + UART;S4: 仅 UART) | ✅ | ✅ | — | 文本(115200) | — | — |
+| F101S3 / F101S4 | F101 | ✅(UART + USB FEL) | ✅ | ✅ | — | 文本(115200) | — | — |
 
-F101S3 的 FEL 仅用于 Bootloader 首装/恢复;S3/S4 的完整 `flash run` 写 app(带 `--script` 时再写 script)、只要求分区能力,当前 SDK 的双镜像 S3 包(`reserved` 代替原 res,不含脚本)可直接 Run,旧版 S3 包的 `res` 可解析但 Run 忽略;只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写 `res` 才需要维护能力,CLI 无写 `res` 入口、不会更新/补写旧包 `res`,`flash-res` 仍不支持。F101S4 没有 `res`、也没有 FEL 恢复路径,要求设备已安装兼容 Bootloader。每个分区 `COMMIT` 成功后设备只接受 `RESET`(约 2 秒后自动启动),所以工具会在写下一个分区前重新打开串口、复位并重新握手——没有控制器时每次都会提示人工复位(窗口 120 秒),把串口 RTS 接 RESET、DTR 不接则可用 `--rts-reset` 自动复位(与 `--control-port` 互斥,`flash bootloader` 不接受 RTS)。**2026-12-01 F101S4 + `--rts-reset` 已在 COM38 完成真机验收**(只写 app/script、Bootloader 未改动、无 FEL,捕获匹配 `source_id` 的 `F101_CSDK_BOOT`/`F101_CSDK_READY`);现场有 `LittleFS mount failed (-84)` 警告,文件系统未验证;S3 未做本轮回归。详见 `guide model --model f101`。
+F101 的 Bootloader 有两个通道、S3/S4 完全相同:握手成功后一次性全量比对 `PARTINFO` 与包内 `partitions.json`,任一分区 offset/size 不符或包内分区在设备上缺项即判定需要更新(设备多出的条目不算不一致);已授权(`--update-bootloader`,或显式 `flash bootloader`)时先发 `MAINTAIN(4)` 做 UART 维护写,设备侧失败再降级 USB FEL,主机侧校验失败(包内 SHA-256、容量、eGON 结构)直接报错、不碰 FEL;`flash bootloader` 省略 `--port` 时直接从 FEL 开始,也接受 `--rts-reset`。S3/S4 的完整 `flash run` 写 app(带 `--script` 时再写 script)、只要求分区能力,当前 SDK 的双镜像包(六段布局,没有 `reserved`)可直接 Run,旧版 S3 包的 `res` 可解析但 Run 忽略;只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写 `res` 才需要维护能力,workflow 与 CLI 都无写 `res` 入口,`flash-res` 仍不支持。每个分区 `COMMIT` 成功后设备只接受 `RESET`(约 2 秒后自动启动),所以工具会在写下一个分区前重新打开串口、复位并重新握手——没有控制器时每次都会提示人工复位(窗口 120 秒),把串口 RTS 接 RESET、DTR 不接则可用 `--rts-reset` 自动复位(与 `--control-port` 互斥)。**2026-12-01 F101S4 + `--rts-reset` 已在 COM38 完成真机验收**(只写 app/script、Bootloader 未改动、无 FEL,捕获匹配 `source_id` 的 `F101_CSDK_BOOT`/`F101_CSDK_READY`);现场有 `LittleFS mount failed (-84)` 警告,文件系统未验证;S3 未做本轮回归;六段布局与双通道更新尚无真机验收。详见 `guide model --model f101`。
 
 各型号的详细命令与注意事项,以 `luatos-cli guide model --model <型号>` 的输出为准。
 

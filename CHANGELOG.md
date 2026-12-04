@@ -39,13 +39,20 @@ All notable changes to this project will be documented in this file.
 #### F101S4（101 分区固件包）与 F101 RTS 复位
 
 - 新增 F101S4：按 `chip.type=f101s4` 识别（布局同样来自 `partitions.json`，PSRAM 32 MiB）；`.soc` 解析与 `soc info` 支持 S4，`flash run` / `flash script` / `flash-fs` / `clear-fs` / `clear-kv` 走 115200 串口加载器。
-- S3/S4 共用同一份 Bootloader，完整 `flash run` 统一只写 `app → script`、只要求分区能力（`PARTITION`）：三镜像包（`reserved` 代替原 res）可直接 Run。`reserved` 只是保留区，CLI 没有写 `res` 的命令入口，`flash flash-res` 仍不支持；`kv` / `littlefs` / `reserved` 等分区元数据原样保留，工具不会虚构 `res` 分区或镜像。
-- S4 暂不支持 `flash bootloader`、USB FEL 恢复与 32 MiB PSRAM 初始化：要求设备预先安装兼容 Bootloader，握手失败或能力不足时直接报错并提示检查 Bootloader、RTS→RESET 接线与 UART 连接，绝不自动刷 Bootloader；低层 FEL 入口（`bootloader_only`、FEL 更新路径）同样在访问硬件之前拒绝 S4。
-- F101 新增 `--rts-reset`：串口 RTS 接 RESET、DTR 不接时，在**同一条已打开串口句柄**上执行「RTS 高 → 保持脉宽（默认 100 ms，`--rts-reset-ms` 覆盖）→ RTS 低 → `HELLO`」，首次进入 Bootloader 与每个分区 `COMMIT` 后的重连都执行；DTR 全程保持低、不参与复位。`--rts-reset` 与 `--control-port` 互斥；`flash bootloader` 拒绝 RTS（RTS 只能复位到 UART，进不了 FEL）。F101 不使用 `--boot-wait-ms`，等待由握手窗口（120 秒）与启动标记窗口（35 秒）负责。
+- S3/S4 共用同一份 Bootloader，完整 `flash run` 统一只写 `app → script`、只要求分区能力（`PARTITION`）：双镜像包可直接 Run。CLI 没有写 `res` 的命令入口，`flash flash-res` 仍不支持；`kv` / `littlefs` 等分区元数据原样保留，工具不会虚构 `res` 分区或镜像。
+- S3/S4 走同一份 Bootloader 更新路径（见下方「变更」）：没有型号分支，也不再要求设备预先安装兼容 Bootloader；PSRAM 初始化仍不做（那是 SDK `fel_psram.py` 的职责，与本工具的 NOR 写入无关）。
+- F101 新增 `--rts-reset`：串口 RTS 接 RESET、DTR 不接时，在**同一条已打开串口句柄**上执行「RTS 高 → 保持脉宽（默认 100 ms，`--rts-reset-ms` 覆盖）→ RTS 低 → `HELLO`」，首次进入 Bootloader 与每个分区 `COMMIT` 后的重连都执行；DTR 全程保持低、不参与复位。`--rts-reset` 与 `--control-port` 互斥；`flash bootloader` 接受 `--rts-reset`（只用于 UART 通道复位，RTS 进不了 FEL，降级 FEL 仍靠控制器或人工按住 FEL）。F101 不使用 `--boot-wait-ms`，等待由握手窗口（120 秒）与启动标记窗口（35 秒）负责。
 - 启动验证的复位顺序是设备 `RESET` → 目标串口 RTS → 控制器 EN → 人工；报告新增复位来源 `rts`（文本显示「目标串口 RTS」），`RESET` 失败仍记为 `automatic`。
 - 型号帮助 `guide model --model f101` 与 `f101s3` / `F101S3` / `f101s4` / `F101S4` 都指向同一份 F101 指南，说明与示例同时体现 S3/S4 与 RTS 接线。
 - 验证状态：S3 的 2026-11-30 真机记录（旧版含 `res` 包）保持不变；**F101S4 与 `--rts-reset` 已于 2026-12-01 在 COM38 完成真机验收**（见下方「真机验收」条目），S3 未做本轮回归。
 - 验证状态（2026-12-02，COM37/CH343，目标板 F101S4）：按标准包 `LuatOS-SoC_V1001_F101S4_101.soc` 执行 `flash run --port COM37 --rts-reset --baud 2000000`，RTS 复位进入 Bootloader 握手、app（deflate + 整区读回）与 script（整区读回）写入、每次 `COMMIT` 后重连复位、启动证据（`source=d456667e…` + `LuatOS@F101S4` 版本行）全部通过；随后用不含 `F101_CSDK_READY` 的自定义脚本再跑一次 `flash run --script`，启动核对由 `LuatOS@` 版本行成立，串口抓包确认自定义脚本已执行；最后用 `flash script` 恢复包内默认脚本。
+
+### 变更
+
+#### F101：Bootloader 双通道更新与六段分区表
+
+- F101：S3/S4 刷机逻辑完全统一，删除 S4 的 FEL 禁令；握手后全量比对 `PARTINFO`，需要更新 Bootloader 时先走 UART 维护写（`MAINTAIN(4)`），设备侧失败再探测/进入 FEL 刷写，主机侧校验失败直接报错；新增 `--update-bootloader` 授权开关（默认关闭，只做授权、不改变判定阈值与降级策略）；`flash bootloader` 走同一流程——给 `--port` 时先 UART 维护写、省略则只走 USB FEL，自带授权不需要 `--update-bootloader`，并接受 `--rts-reset`（旧的拒绝已删除）。
+- F101：适配 SDK 2026-12-04 的六段分区表（`littlefs` 0xC20000/3904 KiB、`kv` 末尾 0xFF0000/64 KiB，移除 `reserved`）。
 
 ### 修复
 
