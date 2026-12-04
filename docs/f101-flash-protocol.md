@@ -8,7 +8,7 @@
 - 型号差异（本工具实现）：**S3/S4 完全同构，没有型号分支**——同一份 Bootloader、同一套分区布局、同一份 Bootloader 更新流程。101 包只有 `bootloader` / `app` 两个镜像（SDK 自 2026-12-03 起不再把 Lua 脚本打进固件包，`script` 分区改由刷机工具合成 LuaDB 写入），完整 `flash run` 统一只写 app（带 `--script` 时再写 script）、只要求 `PARTITION`。SDK 自 2026-12-04 起 101 布局改为六段（`bootloader`/`app`/`script`/`upgrade`/`littlefs`/`kv`），`reserved` 已取消；`kv`/`littlefs` 等分区元数据原样保留，不会虚构 `res`。`res` 只能由库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式传镜像写入（要求 `MAINTENANCE` 能力），workflow 与 CLI 都没有入口，`flash flash-res` 不支持。Bootloader 有 UART 维护写与 USB FEL 两条通道，先 UART、失败降级 FEL（见第 6 节）。
 - 上位机实现：`crates/luatos-flash/src/f101/`（`mod.rs` 顶层、`workflow.rs` 编排、`bootloader.rs` 更新判定与 UART→FEL 降级、`uart.rs` 串口加载器、`fel.rs` USB FEL、`spinor.rs` SPI NOR、`controller.rs` 光耦控制器），CLI 入口在 `crates/luatos-cli/src/cmd_flash.rs`，包解析在 `crates/luatos-soc/src/f101.rs`。
 - 协议参考：SDK 的 `scripts/auto_flash/README.md` 与同目录 `flash_uart.py` / `auto_fel.py`；USB FEL 与 SPI helper 逐字节对齐 xfel v1.4.0（MIT，见 `crates/luatos-flash/src/f101/XFEL-LICENSE`）。
-- 验证状态：**本文内容来自实现、SDK `loader/main.c` 与协议文本核对；真机验收记录集中在 9.5，其余章节仍不能当作实机证据。** 设备事实：任何 `COMMIT` 成功后 `phase=COMMITTED`；该状态下除 `RESET` 外的命令都回 `BAD_SEQUENCE`（同一会话的 `HELLO` 仍会应答，但 `PARTINFO` 等不行），约 2 秒后自动启动应用。解除 `COMMITTED` 只有两类方式：`RESET` 命令，或真正的物理复位（断电重新上电、控制器 EN 脉冲、目标串口 RTS 脉冲）；**换新会话号再 `HELLO` 不清 `phase`**，不同会话号的帧会被设备忽略。因此本工具**每个分区写入后都重新打开串口、真正复位（目标串口 RTS / EN / 人工）并重新握手**——「一个 loader 会话连写多个分区（app/script）」在真机上必然失败。2026-11-30 已完成人工真机验证（S3 旧版含 `res` 包）：FEL Bootloader 读回一致，2 Mbps UART 的旧版包三个分区设备读回一致，软件复位与断电冷启动均捕获匹配 `source_id` 的启动标记和连续心跳；**该记录不代表对当前 SDK 双镜像 S3 包的真机回归**。当前没有外接光耦控制器，全自动路径（CH3 EN / CH4 FEL）仍未做无人值守实机验收；**F101S4 与 `--rts-reset` 已于 2026-12-01 在 COM38 完成真机验收**（见 9.5），仓库里的 `mock.rs`、内存 NOR、假加载器只覆盖协议编码与编排分支，**不是实机证据**。当前 SDK 应用改用 `F101_CSDK_BOOT`/`F101_CSDK_READY`，工具同时兼容两代标记与 `LuatOS@` 版本行（见 9.4）。**2026-12-02 在 COM37（CH343，RTS→RESET）用标准包 `LuatOS-SoC_V1001_F101S4_101.soc` 复测**（当时的包还带 `script.bin`）：`flash run --rts-reset --baud 2000000` 写 app/script 并读回、每次 `COMMIT` 后重连复位、`source=` 与 `LuatOS@` 就绪证据均通过；不含 `F101_CSDK_READY` 的自定义脚本同样通过启动核对。**2026-12-03 再次用 SDK 最新双镜像包在 COM37 复测（脚本由 `--script` 现场合成）**：`flash run --script` 写 app + 自定义 LuaDB、`flash script --script`/`--bin` 单独写脚本分区、不带 `--script` 的 `flash run` 只写 app 并保留设备脚本，三条路径都通过设备读回与 `source=`+`LuatOS@` 启动证据。**2026-12-04 的六段分区表与 Bootloader 双通道更新（UART 维护写优先、失败降级 FEL）尚无真机验收记录**：现有记录都来自五段布局与「S4 只能走 UART」的旧流程，新流程需按第 6 节逐条重跑。
+- 验证状态：**本文内容来自实现、SDK `loader/main.c` 与协议文本核对；真机验收记录集中在 9.5，其余章节仍不能当作实机证据。** 设备事实：任何 `COMMIT` 成功后 `phase=COMMITTED`；该状态下除 `RESET` 外的命令都回 `BAD_SEQUENCE`（同一会话的 `HELLO` 仍会应答，但 `PARTINFO` 等不行），约 2 秒后自动启动应用。解除 `COMMITTED` 只有两类方式：`RESET` 命令，或真正的物理复位（断电重新上电、控制器 EN 脉冲、目标串口 RTS 脉冲）；**换新会话号再 `HELLO` 不清 `phase`**，不同会话号的帧会被设备忽略。因此本工具**每个分区写入后都重新打开串口、真正复位（目标串口 RTS / EN / 人工）并重新握手**——「一个 loader 会话连写多个分区（app/script）」在真机上必然失败。2026-11-30 已完成人工真机验证（S3 旧版含 `res` 包）：FEL Bootloader 读回一致，2 Mbps UART 的旧版包三个分区设备读回一致，软件复位与断电冷启动均捕获匹配 `source_id` 的启动标记和连续心跳；**该记录不代表对当前 SDK 双镜像 S3 包的真机回归**。当前没有外接光耦控制器，全自动路径（CH3 EN / CH4 FEL）仍未做无人值守实机验收；**F101S4 与 `--rts-reset` 已于 2026-12-01 在 COM38 完成真机验收**（见 9.5），仓库里的 `mock.rs`、内存 NOR、假加载器只覆盖协议编码与编排分支，**不是实机证据**。当前 SDK 应用改用 `F101_CSDK_BOOT`/`F101_CSDK_READY`，工具同时兼容两代标记与 `LuatOS@` 版本行（见 9.4）。**2026-12-02 在 COM37（CH343，RTS→RESET）用标准包 `LuatOS-SoC_V1001_F101S4_101.soc` 复测**（当时的包还带 `script.bin`）：`flash run --rts-reset --baud 2000000` 写 app/script 并读回、每次 `COMMIT` 后重连复位、`source=` 与 `LuatOS@` 就绪证据均通过；不含 `F101_CSDK_READY` 的自定义脚本同样通过启动核对。**2026-12-03 再次用 SDK 最新双镜像包在 COM37 复测（脚本由 `--script` 现场合成）**：`flash run --script` 写 app + 自定义 LuaDB、`flash script --script`/`--bin` 单独写脚本分区、不带 `--script` 的 `flash run` 只写 app 并保留设备脚本，三条路径都通过设备读回与 `source=`+`LuatOS@` 启动证据。**2026-12-04 的六段分区表与 Bootloader 双通道更新（UART 维护写优先、失败降级 FEL）尚无真机验收记录**：现有记录都来自七段布局（`bootloader`/`app`/`script`/`upgrade`/`reserved`/`kv`/`littlefs`）与「S4 只能走 UART」的旧流程，新流程需按第 6 节逐条重跑。
 
 ## 1. 101 分区 SOC 包
 
@@ -34,7 +34,7 @@
     "bl_addr": "0", "app_addr": "20000", "script_addr": "3a0000",
     "nvm_addr": "ff0000", "fskv_addr": "ff0000", "fs_addr": "c20000", "force_br": "115200"
   },
-  "user": { "log_br": "115200", "type": "soc" }
+  "user": { "log_br": "6000000", "type": "soc" }
 }
 ```
 
@@ -86,7 +86,7 @@ S4 的同一份表只差 `chip.type` 与 `psram_size`（`0x2000000`，32 MiB）�
 | `littlefs` | `0xC20000` | `0x3D0000` | 用户文件系统（3904 KiB，到 `0xFEFFFF`） |
 | `kv` | `0xFF0000` | `0x010000` | FSKV 键值区（NOR 末尾 64 KiB） |
 
-包里 `kv`/`littlefs` 等分区元数据必须原样保留：工具按名字查 `script`/`kv`/`littlefs` 等分区，不会为任何型号推断一个不存在的 `res`。101 布局没有 `res` 镜像；协议层的分区 ID 6 仍叫 `res`（`uart.rs` 的映射表未变），但 2026-12-04 起的六段布局里没有对应分区条目，只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式传镜像时才可用（要求 `MAINTENANCE` 能力），workflow 与 CLI 都没有这个入口，`flash flash-res` 仍不支持。旧包的 `res` 分区条目仍能解析，但它的镜像不加载、`flash run` 也不会写它。
+包里 `kv`/`littlefs` 等分区元数据必须原样保留：工具按名字查 `script`/`kv`/`littlefs` 等分区，不会为任何型号推断一个不存在的 `res`。101 布局没有 `res` 镜像；协议层的分区 ID 6 仍叫 `res`（`uart.rs` 的映射表未变），但 2026-12-04 起的六段布局里没有对应分区条目，只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式传镜像时才可用（要求 `MAINTENANCE` 能力），workflow 与 CLI 都没有这个入口，`flash flash-res` 仍不支持。**旧布局包（含 `res`/`reserved`）会被判为「分区布局与固件包不一致」**：`reserved` 在协议映射表里没有分区 ID（`partition_id("reserved")` 返回 `None`），`res` 在新设备 `PARTINFO` 里也没有第 6 项，两者都会成为「设备缺失」的差异；即使授权更新 Bootloader，回连后的重新比对仍不一致，工具会停在「更新 Bootloader 后加载器仍不满足要求」并提示人工检查——这类包请用新 SDK 重新打包。
 
 ## 2. 串口链路
 
@@ -134,7 +134,7 @@ S4 的同一份表只差 `chip.type` 与 `psram_size`（`0x2000000`，32 MiB）�
 | `RAMEXEC` | `0x0E` | 否 | 执行 RAM |
 | `INFO` | `0x0F` | 否 | 设备信息 |
 | `RESET` | `0x10` | 是 | 软件复位（需要能力位 bit6） |
-| `MAINTAIN` | `0x11` | 是 | 维护写授权（`res`） |
+| `MAINTAIN` | `0x11` | 是 | 维护写授权（`bootloader`/`res`） |
 
 ### 2.4 状态码
 
@@ -318,7 +318,7 @@ S3 与 S4 走同一份流程，没有型号分支；顺序固定，不因「觉�
 5. 需要更新但未授权 → 报错停下，提示加 `--update-bootloader` 或改用 `flash bootloader`。
 6. 需要更新且已授权（`--update-bootloader`，或显式执行 `flash bootloader`）→ 先发 `MAINTAIN(4)` 做 UART 维护写（帧序 `PARTINFO` → `MAINTAIN(4)` → `BEGIN` → `DATA` → `COMMIT`）。
 7. UART 维护写失败时分两类处理：**主机侧校验失败**（包内 SHA-256、容量、eGON 结构）直接报错，不写 Bootloader 也不碰 FEL；**设备侧或通信问题**才探测 FEL——已枚举到就直接写，否则进入 FEL 模式（控制器 CH EN/FEL 序列，或人工按住 FEL 复位）后写 Bootloader。握手完全没有应答（`NoLoader`）时没有 UART 会话可写，直接进入这一步的 FEL 探测。
-8. 写完松开 FEL、复位回 UART、重新握手并重新比对：**握手成功但仍不一致 → 报错停下，不再二次写入**；回连握手失败 → 降级 FEL 重写。
+8. 写完松开 FEL、复位回 UART、重新握手并重新比对：**握手成功但仍不一致 → 报错停下，不再二次写入**。回连握手失败分两支：**UART 维护写成功但回连握手失败 → 再降级 FEL 只写一次**；**FEL 写完回连握手失败 → 直接按「两条通道都失败」收尾，不会再写一次**。
 9. 两条通道都失败时，错误信息写明「设备可能已无法从 NOR 启动，需要按住 FEL 上电」。
 10. 每写一个分区（`COMMIT OK` → `COMMITTED`）都要复位、重新打开串口并重新握手，才能写下一个分区；启动验证留在最后一个分区那次会话上。
 11. 协议版本为 0 或高于 2 属于兼容性/配置错误，直接返回，不降级去动 FEL。
@@ -344,7 +344,7 @@ S3 与 S4 走同一份流程，没有型号分支；顺序固定，不因「觉�
 
 ### 7.1 人工（没有外接控制器，也没有 RTS 接线）
 
-`luatos-cli flash run --soc <101.soc> --port COM36`（只走其中一条分支：能力与布局都满足走 4–5，需要更新 Bootloader 走 6–7）：
+`luatos-cli flash run --soc <101.soc> --port COM36`（只走其中一条分支：能力与布局都满足走 4–5；需要更新 Bootloader 时**未授权停在 5**，加了 `--update-bootloader` 才走 6–7）：
 
 1. 校验参数 → 加载并校验 `.soc` → 在内存里读完角色镜像（S3/S4 都是 bootloader/app；旧包还带 script）并核对字节数与 SHA-256。**eGON 结构校验作用于写入 Bootloader 的两条通道**（UART 维护写与 FEL，见 4.2），S3/S4 相同。
 2. 打开 COM36（115200 8N1、DTR 低、RTS 释放），提示「无控制器：请保持 FEL 松开，手动 EN 复位或断电重新上电」。**先打开串口再 EN 复位**，复位后的 HELLO 不会漏。
@@ -400,7 +400,9 @@ S3 与 S4 走同一份流程，没有型号分支；顺序固定，不因「觉�
 - `flash-fs`：本地按 4096 字节块、以包内 `littlefs` 分区容量构建 LittleFS 镜像 → 写 littlefs。
 - `clear-fs` / `clear-kv`：发 `ERASE`，要求设备报告的擦除字节数等于分区容量。
 
-以上三条都接受 `--rts-reset`：复位就是目标串口自己在**本次连接打开的句柄**上断言/释放 RTS（跨分区重连时先重开串口再在新句柄上脉冲），与控制器互斥。
+以上命令都接受 `--rts-reset`：复位就是目标串口自己在**本次连接打开的句柄**上断言/释放 RTS（跨分区重连时先重开串口再在新句柄上脉冲），与控制器互斥。
+
+`flash script` / `flash-fs` / `clear-fs` / `clear-kv` 与 `flash run` 走同一段 `connect_uart`：握手成功后同样做全量布局比对与能力检查。命中「需要更新 Bootloader」时**未授权会直接报错**（与 `flash run` 是同一条错误），授权后按第 6 节先 UART 维护写、失败再降级 FEL；这几条命令都会因此重建会话后再继续写入/擦除。设备仍跑旧布局 Bootloader 时，这几条命令与 `flash run` 一样需要 `--update-bootloader`。
 
 ## 8. 控制器协议（光耦板）
 
@@ -450,7 +452,7 @@ S3 与 S4 走同一份流程，没有型号分支；顺序固定，不因「觉�
 
 ### 9.5 真机验收记录（F101S4，COM38，2026-12-01）
 
-> **以下是历史验收记录**：当时的分区表还是五段（含 `reserved`，`littlefs` 在 `0xE80000`、`kv` 在 `0xE70000`），Bootloader 只有 S3 的 FEL 通道。现行六段布局见第 1 节、S3/S4 统一的双通道更新流程见第 6 节；下列记录**没有按新布局/新流程重跑**，其中的旧包、旧地址与「未走 FEL」等表述都只描述当时的状态。
+> **以下是历史验收记录**：当时的分区表还是七段（`bootloader`/`app`/`script`/`upgrade`/`reserved`/`kv`/`littlefs`，`littlefs` 在 `0xE80000`、`kv` 在 `0xE70000`），Bootloader 只有 S3 的 FEL 通道。现行六段布局见第 1 节、S3/S4 统一的双通道更新流程见第 6 节；下列记录**没有按新布局/新流程重跑**，其中的旧包、旧地址与「未走 FEL」等表述都只描述当时的状态。
 
 - 初始包的应用控制台在 UART4（PE2/PE3），COM38 只能看到 Bootloader 跳转；用户选择重建同口固件。当前 SDK 重建的 F101S4 101 包经新 ELF 反汇编确认应用改用 UART1（PB0/PB1）。
 - 最终包 `LuatOS-SoC_V1001_F101S4_101.soc`（`source_id=a2fa9b8030b173871fe3b8523a295cc87b31275c9a9dba2e525e61e65e5920dc`），release CLI 执行 `flash run --port COM38 --rts-reset --rts-reset-ms 100 --baud 115200 --tail-log-secs 10` 完整通过。

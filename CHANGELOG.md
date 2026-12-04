@@ -24,10 +24,10 @@ All notable changes to this project will be documented in this file.
 #### F101S3（101 分区固件包）
 
 - `luatos-flash` 新增 `f101` 模块：USB 原生 FEL（`1F3A:EFE8`，AWUC/AWUS 与 FEL 命令按 xfel v1.4.0 实现，MIT）+ 115200 串口加载器（`00 | COBS(帧头+载荷+CRC32) | 00`），支持 deflate、1/2/6 Mbps 与设备整区读回。
-- `flash run` 按「先 UART、必要时 FEL 只修 Bootloader、随后全部走 UART」编排：只有握手失败或缺少本次操作必需的能力位才访问 FEL；协议版本为 0 或高于 2 直接报错，不降级、不按 hash 猜版本。
-- 分区职责固定：FEL 只写 `bootloader`；UART 写 `app`/`script`/`kv`/`littlefs`（`kv`/`littlefs` 支持独立擦除）；`bootloader`/`upgrade`/`res` 明确拒绝 UART 写入（101 布局的 `reserved` 不分配镜像，协议层的 `PARTITION_RES` 只在库 API 显式传镜像时可用）。
+- `flash run` 按「先 UART、需要时更新 Bootloader、随后全部走 UART」编排：握手失败、缺少本次操作必需的能力位、或设备 `PARTINFO` 与包内 `partitions.json` 不一致都会触发 Bootloader 更新（需要 `--update-bootloader` 授权，或改用显式 `flash bootloader`）；协议版本为 0 或高于 2 直接报错，不降级、不按 hash 猜版本。
+- 分区职责固定：FEL 只写 `bootloader`；UART 写 `app`/`script`/`kv`/`littlefs`（`kv`/`littlefs` 支持独立擦除）；`bootloader` 只能走维护写（`MAINTAIN(4)`），`upgrade` 明确拒绝普通写，协议层的 `PARTITION_RES` 只在库 API 显式传镜像时可用。
 - `BEGIN` 兼容三种长度：app 明文 8 字节、app deflate 16 字节、其它分区 20 字节（含分区 ID）；`COMMIT` 不重发，只有设备返回 `OK`（整区擦写并读回）才记为成功。
-- `flash bootloader` 只走 USB FEL，可省略 `--port`；`flash script`/`flash-fs`/`clear-fs`/`clear-kv` 接入同一套 workflow。
+- `flash bootloader` 给 `--port` 时先走 UART 维护写、省略时只走 USB FEL；自带授权、接受 `--rts-reset`；`flash script`/`flash-fs`/`clear-fs`/`clear-kv` 接入同一套 workflow。
 - 新增扁平参数 `--control-port`/`--en-channel`/`--fel-channel`/`--fel-device`：有控制器时 CH3 EN / CH4 FEL 全自动复位与进入 FEL，没有控制器时在同一条命令里给出人工操作提示并继续等待；用过的通道在成功与失败路径都会释放，释放未确认会显式报错。
 - 启动证据只认启动行 `F101_BOOT`/`F101_CSDK_BOOT source=<source_id>` 与就绪证据：显式 `F101_UART_READY`/`F101_CSDK_READY`，或标准 `luat_main()` 打印的 `LuatOS@<型号>` 版本行（用户烧不含 CSDK 标记的自定义脚本时仍能核对）。`source_id` 从 `app.img` 的启动行提取，不写在包元数据里。`RESET` 应答、控制器 ACK、FEL 枚举与 `F101CTL HASHFW`（已停用）都不作为启动判据。`RESET` 失败时继续等待 `COMMIT` 后的自动启动标记，复位来源记为 `automatic`。
 - **每个分区 `COMMIT` 成功后设备进入 `COMMITTED`**（除 `RESET` 外命令都 `BAD_SEQUENCE`，约 2 秒后自动启动），因此每次写下一个分区都会重新打开串口、复位、重新握手与切速；Bootloader 镜像还要通过宿主端 eGON 结构校验（长度/对齐/magic/长度字段/`JAL` 目标/BROM 校验和）才会进 USB。
@@ -52,7 +52,8 @@ All notable changes to this project will be documented in this file.
 #### F101：Bootloader 双通道更新与六段分区表
 
 - F101：S3/S4 刷机逻辑完全统一，删除 S4 的 FEL 禁令；握手后全量比对 `PARTINFO`，需要更新 Bootloader 时先走 UART 维护写（`MAINTAIN(4)`），设备侧失败再探测/进入 FEL 刷写，主机侧校验失败直接报错；新增 `--update-bootloader` 授权开关（默认关闭，只做授权、不改变判定阈值与降级策略）；`flash bootloader` 走同一流程——给 `--port` 时先 UART 维护写、省略则只走 USB FEL，自带授权不需要 `--update-bootloader`，并接受 `--rts-reset`（旧的拒绝已删除）。
-- F101：适配 SDK 2026-12-04 的六段分区表（`littlefs` 0xC20000/3904 KiB、`kv` 末尾 0xFF0000/64 KiB，移除 `reserved`）。
+- F101：适配 SDK 2026-12-04 的六段分区表（`littlefs` 0xC20000/3904 KiB、`kv` 末尾 0xFF0000/64 KiB，移除 `reserved`）。旧布局包（含 `res`/`reserved`）会被判为「分区布局与固件包不一致」，即使授权更新 Bootloader 也会停在「仍不满足要求」，请用新 SDK 重新打包。
+- F101：报告新增 JSON 字段 `bootloader_update`（`reason` / `channel`（`uart`/`fel`）/ `readback_verified`）；文本报告的 Bootloader 行改为「经 UART 维护写更新（原因，读回校验…）/ 经 USB FEL 更新（…）/ 未改动（加载器能力与分区布局均与固件包一致，无需更新）」。旧字段 `bootloader_updated` / `bootloader_readback_verified` 退化为只反映 FEL 通道（UART 维护写的结论看 `bootloader_update`）。
 
 ### 修复
 

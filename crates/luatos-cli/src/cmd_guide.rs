@@ -61,7 +61,7 @@ const GUIDES: &[ModelGuide] = &[
     ModelGuide {
         key: "f101s3",
         aliases: &["f101", "f101s3", "f101s4"],
-        description: "F101S3/F101S4（101 分区固件包；固件包只装 Bootloader/App，脚本由 --script 现场合成 LuaDB 写入脚本分区；完整 run 写 app、带 --script 时再写 script，只要求分区能力；S3/S4 同一套流程，需要时用 flash bootloader 更新 Bootloader；RTS→RESET 可在同一串口复位，没有 RTS 接线时用 --control-port 控制器）",
+        description: "F101S3/F101S4（101 分区固件包；固件包只装 Bootloader/App，脚本由 --script 现场合成 LuaDB 写入脚本分区；完整 run 写 app、带 --script 时再写 script，只要求分区能力；S3/S4 同一套流程，设备 Bootloader 与包不一致时加 --update-bootloader 授权更新，或直接用 flash bootloader；RTS→RESET 可在同一串口复位，没有 RTS 接线时用 --control-port 控制器）",
         flash_example: "luatos-cli flash run --soc LuatOS-SoC_V1001_F101S3_101.soc --port COM36 --rts-reset --script lua/",
         log_example: "luatos-cli log view --port COM36 --baud 115200",
         docs_path: "docs\\models\\f101s3.md",
@@ -209,6 +209,8 @@ mod tests {
             "{}",
             guide.description
         );
+        // 撞上「需要更新 Bootloader」时，型号指南必须能查到授权开关。
+        assert!(guide.description.contains("--update-bootloader"), "{}", guide.description);
         assert!(!guide.description.contains("app/script/res"), "S3 的 Run 不再写 res: {}", guide.description);
 
         assert!(guide.flash_example.starts_with("luatos-cli flash run "), "{}", guide.flash_example);
