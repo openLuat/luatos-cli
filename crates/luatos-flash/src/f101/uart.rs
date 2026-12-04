@@ -2734,9 +2734,11 @@ mod tests {
         // 空镜像。
         let mut loader = loader_with(FakeLoader::new());
         loader.hello().unwrap();
+        let before = loader.link().requests.len();
         let err = loader.write_bootloader_maintenance(&fixture.package, &[], &on_progress, &no_cancel()).unwrap_err();
         assert!(host_rejected_typed(&err), "空镜像是主机侧拒绝：{err:#}");
         assert!(classify_host_rejected(&format!("{err:#}")));
+        assert_eq!(loader.link().requests.len(), before, "主机侧拒绝时不得发命令");
     }
 
     /// 上层降级判据：错误链里带 `HostRejected`（`error.chain().any(downcast_ref)`）。
