@@ -61,7 +61,7 @@ const GUIDES: &[ModelGuide] = &[
     ModelGuide {
         key: "f101s3",
         aliases: &["f101", "f101s3", "f101s4"],
-        description: "F101S3/F101S4（101 分区固件包；固件包只装 Bootloader/App，脚本由 --script 现场合成 LuaDB 写入脚本分区；完整 run 写 app、带 --script 时再写 script，只要求分区能力；S3/S4 同一套流程，设备 Bootloader 与包不一致时加 --update-bootloader 授权更新，或直接用 flash bootloader；RTS→RESET 可在同一串口复位，没有 RTS 接线时用 --control-port 控制器；加载器握手默认 115200 对接旧 Bootloader，新 Bootloader 用 --loader-baud 6000000；应用日志是 0xA5 二进制帧，可用 log ramdump 拉取死机内存）",
+        description: "F101S3/F101S4（101 分区固件包；固件包只装 Bootloader/App，脚本由 --script 现场合成 LuaDB 写入脚本分区；完整 run 写 app、带 --script 时再写 script，只要求分区能力；S3/S4 同一套流程，设备 Bootloader 与包不一致时加 --update-bootloader 授权更新，或直接用 flash bootloader；RTS→RESET 可在同一串口复位，没有 RTS 接线时用 --control-port 控制器；加载器握手默认自动探测（先包内 bootloader_br，再回退 115200/6000000），也可用 --loader-baud 固定；应用日志是 0xA5 二进制帧，可用 log ramdump 拉取死机内存）",
         flash_example: "luatos-cli flash run --soc LuatOS-SoC_V1001_F101S3_101.soc --port COM36 --rts-reset --script lua/",
         log_example: "luatos-cli log view --port COM36 --baud 6000000",
         docs_path: "docs\\models\\f101s3.md",

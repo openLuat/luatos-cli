@@ -50,7 +50,7 @@ pub struct ResetArgs {
     #[arg(long)]
     pub update_bootloader: bool,
 
-    /// F101: 串口加载器握手波特率；旧 Bootloader 用 115200（默认），新 SDK Bootloader 用 6000000
+    /// F101: 串口加载器握手波特率；省略时自动探测（先包内 bootloader_br，再回退 115200/6000000）
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     pub loader_baud: Option<u32>,
 }
@@ -83,9 +83,9 @@ impl ResetArgs {
         F101Options {
             port: port.trim().to_string(),
             // 显式指定新 Bootloader 的握手速率时，传输默认沿用同一速率；固件包加载后
-            // 仍会被 `download.force_br` 覆盖。
+            // 仍会被 `download.force_br` 覆盖。未指定时 `loader_baud=None`，由工作流自动探测。
             baud: loader_baud,
-            loader_baud,
+            loader_baud: self.loader_baud,
             control_port: self.control_port.clone(),
             rts_reset: self.rts_reset.then(|| Duration::from_millis(self.rts_reset_ms)),
             en_channel: self.en_channel,
@@ -224,16 +224,17 @@ mod tests {
         assert_eq!(cmd.reset.f101_bootloader_options().rts_reset, None);
     }
 
-    /// `--loader-baud` 默认 115200（旧 Bootloader），显式值原样进入 F101Options。
+    /// `--loader-baud` 省略时为自动探测（None），显式值原样进入 F101Options。
     #[test]
     fn f101_loader_baud_reaches_options() {
         let cmd = parse(&[]).unwrap();
         assert_eq!(cmd.reset.loader_baud, None);
-        assert_eq!(cmd.reset.f101_options("COM37").loader_baud, 115_200);
+        assert_eq!(cmd.reset.f101_options("COM37").loader_baud, None);
+        assert_eq!(cmd.reset.f101_options("COM37").baud, 115_200, "自动探测时传输仍从 115200 起步，包加载后取 force_br");
 
         let cmd = parse(&["--loader-baud", "6000000"]).unwrap();
         assert_eq!(cmd.reset.loader_baud, Some(6_000_000));
-        assert_eq!(cmd.reset.f101_options("COM37").loader_baud, 6_000_000);
+        assert_eq!(cmd.reset.f101_options("COM37").loader_baud, Some(6_000_000));
         // 显式给 6 Mbaud 握手时，裸选项的传输速率也默认 6 Mbaud（之后仍会被
         // 固件包的 download.force_br 覆盖），不会触发「不能切回 115200」的校验。
         assert_eq!(cmd.reset.f101_options("COM37").baud, 6_000_000);

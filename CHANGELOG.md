@@ -50,7 +50,7 @@ All notable changes to this project will be documented in this file.
 #### F101 固件包 6 Mbaud、SOC 日志与 ramdump（2026-12-05）
 
 - `.soc` 解析新增 `download.bootloader_br` 与 `download.force_br`：前者是包内 Bootloader 的握手/日志速率（新 SDK 6000000，旧包缺省 115200），后者是握手后的传输速率。Bootloader 更新成功后，回连按包声明的 `bootloader_br` 握手，不再固定 115200。
-- 新增 `--loader-baud`（F101 所有刷机入口）：默认 115200 对接当前仍安装的旧 Bootloader；装了新 Bootloader 后可显式传 6000000。传输速率未指定时取包内 `force_br`（新 SDK 6000000），`--baud` 仍可覆盖。握手速率 6 Mbaud 时禁止把传输设回 115200（设备不接受该 BAUD 命令）。
+- 加载器握手速率默认**自动探测**：先按包内 `download.bootloader_br`（新 SDK 6000000），无应答再回退 115200/6000000；RTS/控制器自动复位时每个候选约 3 秒，人工复位约 20 秒，最后一个候选使用完整 `uart_timeout`。`--loader-baud` 可固定速率、跳过探测。传输速率未指定时取包内 `force_br`（新 SDK 6000000），`--baud` 仍可覆盖。握手速率 6 Mbaud 时禁止把传输设回 115200（设备不接受该 BAUD 命令）。
 - 应用日志改为按固件包 `user.log_br` 监听：新 SDK 是 6 Mbaud，日志是 `0xA5` 定界 + `0xA6` 转义 + CRC16/MODBUS 的二进制帧；刷机后 `--tail-log-secs` 此前固定按 115200 文本监听，现走混合解码（纯文本启动行 + SOC 日志帧）。启动核对仍接受纯文本 `F101_CSDK_BOOT source=` 与二进制帧里的 `LuatOS@` 版本行。
 - 新增 `log ramdump --port COM37 --baud 6000000 --out dump [--trigger]`：通过 SOC 日志命令通道读取 `GET_RAMDUMP_INFO(4)` 的两段内存，用 `GET_RAM_DATA(5)` 分块拉取、丢包重试，最后 `SET_RAMDUMP_FINISH(16)` 让设备重启；`--trigger` 会先发 `ASSERT(3)` 制造一次死机，便于验证 crash ramdump。
 - 验证状态：见本轮 COM37 真机记录（旧 Bootloader 115200 握手、传输切 6 Mbaud、应用日志 6 Mbaud 二进制帧、ramdump 全量拉取）。

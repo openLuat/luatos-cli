@@ -47,7 +47,7 @@ use crate::f101::controller::{ChannelPair, Controller, ResetControl, EN_FEL_HOLD
 use crate::f101::fel::{is_retryable, FelSelector};
 use crate::f101::uart::{
     BootMarkers, EraseReport, HelloInfo, PartitionInfo, ProtocolVersionError, SerialLink, UartLoader, UartTiming, WriteReport, CAP_DEVICE_CONTROL, CAP_MAINTENANCE, CAP_PARTITION,
-    DEFAULT_BAUD, READY_EVIDENCE, SUPPORTED_BAUDS,
+    DEFAULT_BAUD, FAST_BAUD, READY_EVIDENCE, SUPPORTED_BAUDS,
 };
 use crate::f101::RUN_REQUIRED_CAPABILITIES;
 use crate::{FlashProgress, ProgressCallback};
@@ -86,8 +86,6 @@ pub const PROMPT_BOOT_MANUAL_RESET: &str =
 /// 否则一次串口抖动就会被判成布局不一致并触发 Bootloader 擦写。
 const PARTINFO_FAILURE: &str = "读取 F101 加载器 PARTINFO 失败：这是通信/设备错误，不能当作分区布局不一致";
 
-/// 握手失败后的重试间隔（每轮 `HELLO` 自身还有重发窗口）。
-const HANDSHAKE_RETRY: Duration = Duration::from_millis(50);
 /// 人工进入 FEL 时的枚举轮询间隔。
 const MANUAL_FEL_POLL: Duration = Duration::from_millis(250);
 /// 人工松开 FEL 后、访问 SPI NOR 前的稳定等待。
@@ -110,9 +108,9 @@ pub struct F101Options {
     pub baud: u32,
     /// 串口加载器的握手速率：旧 Bootloader 115200，新 Bootloader 6000000。
     ///
-    /// 这是**设备上已经安装的** Bootloader 的速率，不是固件包 `download.bootloader_br`
-    /// （那是包内新 Bootloader 装好之后的速率）。缺省为 [`DEFAULT_BAUD`]。
-    pub loader_baud: u32,
+    /// `None` 表示自动探测：先按固件包 `download.bootloader_br` 握手，无应答再回退
+    /// [`DEFAULT_BAUD`]（旧 Bootloader）。`Some` 时只用这个速率，不再探测。
+    pub loader_baud: Option<u32>,
     /// 外部光耦控制器串口（9600 8N1）；`None` 表示人工复位/进 FEL。
     pub control_port: Option<String>,
     /// 目标串口 RTS→RESET 复位的脉宽；`Some` 时同一 UART 上脉冲 RTS（与 `control_port` 互斥）。
@@ -140,7 +138,7 @@ impl Default for F101Options {
         Self {
             port: String::new(),
             baud: DEFAULT_BAUD,
-            loader_baud: DEFAULT_BAUD,
+            loader_baud: None,
             control_port: None,
             rts_reset: None,
             en_channel: DEFAULT_EN_CHANNEL,
@@ -176,9 +174,15 @@ impl F101Options {
         self
     }
 
-    /// 设置串口加载器的握手速率（旧 Bootloader 115200，新 Bootloader 6000000）。
+    /// 固定串口加载器的握手速率（旧 Bootloader 115200，新 Bootloader 6000000）。
     pub fn with_loader_baud(mut self, baud: u32) -> Self {
-        self.loader_baud = baud;
+        self.loader_baud = Some(baud);
+        self
+    }
+
+    /// 自动探测握手速率（先包内声明，再回退 115200）。
+    pub fn with_auto_loader_baud(mut self) -> Self {
+        self.loader_baud = None;
         self
     }
 
@@ -218,17 +222,17 @@ impl F101Options {
             "不支持的 F101 串口速率 {}（仅支持 115200、1000000、2000000、6000000）",
             self.baud
         );
-        ensure!(
-            SUPPORTED_BAUDS.contains(&self.loader_baud),
-            "不支持的 F101 加载器握手速率 {}（仅支持 115200、1000000、2000000、6000000）",
-            self.loader_baud
-        );
-        // 新 Bootloader 以 6 Mbaud 握手后不接受 BAUD 切回 115200；直接报出配置矛盾。
-        ensure!(
-            self.loader_baud == DEFAULT_BAUD || self.baud != DEFAULT_BAUD,
-            "F101 加载器以 {} 握手时不能把传输速率设为 115200（设备不接受 BAUD 切回 115200）",
-            self.loader_baud
-        );
+        if let Some(loader_baud) = self.loader_baud {
+            ensure!(
+                SUPPORTED_BAUDS.contains(&loader_baud),
+                "不支持的 F101 加载器握手速率 {loader_baud}（仅支持 115200、1000000、2000000、6000000）"
+            );
+            // 新 Bootloader 以 6 Mbaud 握手后不接受 BAUD 切回 115200；直接报出配置矛盾。
+            ensure!(
+                loader_baud == DEFAULT_BAUD || self.baud != DEFAULT_BAUD,
+                "F101 加载器以 {loader_baud} 握手时不能把传输速率设为 115200（设备不接受 BAUD 切回 115200）"
+            );
+        }
         let channels = ChannelPair::new(self.en_channel, self.fel_channel)?;
         let fel_device = self
             .fel_device
@@ -266,8 +270,8 @@ pub struct F101Config {
     pub port: String,
     /// 传输速率。
     pub baud: u32,
-    /// 串口加载器握手速率（设备上已安装的 Bootloader）。
-    pub loader_baud: u32,
+    /// 串口加载器握手速率；`None` 表示自动探测。
+    pub loader_baud: Option<u32>,
     /// 控制器串口。
     pub control_port: Option<String>,
     /// 目标串口 RTS 复位脉宽（`None` 表示不启用）。
@@ -286,6 +290,26 @@ pub struct F101Config {
     pub update_bootloader: bool,
     /// 串口时序。
     pub timing: UartTiming,
+}
+
+impl F101Config {
+    /// 本次会话要尝试的加载器握手速率（按优先级）。
+    ///
+    /// - 显式 `--loader-baud`：只试该速率，不做猜测。
+    /// - 自动：先试固件包 `download.bootloader_br`（新包 6000000、旧包 115200），
+    ///   再回退 115200 与 6000000，兼容「新包刷旧设备」和「旧包刷新设备」。
+    pub fn loader_candidates(&self, package: &F101Package) -> Vec<u32> {
+        if let Some(baud) = self.loader_baud {
+            return vec![baud];
+        }
+        let mut candidates = vec![package.bootloader_baud()];
+        for fallback in [DEFAULT_BAUD, FAST_BAUD] {
+            if !candidates.contains(&fallback) {
+                candidates.push(fallback);
+            }
+        }
+        candidates
+    }
 }
 
 // ─── 请求 ────────────────────────────────────────────────────────────────────
@@ -591,6 +615,10 @@ pub trait FlashBackend {
 pub trait LoaderSession {
     /// 握手。
     fn hello(&mut self) -> Result<HelloInfo>;
+    /// 在指定窗口内握手；默认忽略窗口，直接用 [`LoaderSession::hello`]。
+    fn hello_with_window(&mut self, _window: Duration) -> Result<HelloInfo> {
+        self.hello()
+    }
     /// 切换传输速率。
     fn select_baud(&mut self, baud: u32) -> Result<()>;
     /// 写固件包内的分区镜像（保留包内 SHA-256 校验）。
@@ -644,6 +672,10 @@ impl FlashBackend for F101Hardware {
 impl LoaderSession for UartLoader<SerialLink> {
     fn hello(&mut self) -> Result<HelloInfo> {
         UartLoader::hello(self)
+    }
+
+    fn hello_with_window(&mut self, window: Duration) -> Result<HelloInfo> {
+        UartLoader::hello_with_window(self, window)
     }
 
     fn select_baud(&mut self, baud: u32) -> Result<()> {
@@ -885,6 +917,8 @@ pub fn execute(
         Some(port) => Some(backend.open_controller(port).with_context(|| format!("打开 F101 控制器串口 {port} 失败"))?),
         None => None,
     };
+    let loader_candidates = config.loader_candidates(package);
+    let initial_loader_baud = loader_candidates.first().copied().unwrap_or(DEFAULT_BAUD);
     let mut session = Session {
         backend,
         package,
@@ -896,7 +930,8 @@ pub fn execute(
         plan,
         controller,
         loader: None,
-        loader_baud: config.loader_baud,
+        loader_candidates,
+        loader_baud: initial_loader_baud,
         hello: None,
         nor_write: NorWrite::NotStarted,
         report: &mut report,
@@ -1043,8 +1078,10 @@ pub(crate) struct Session<'a> {
     controller: Option<Box<dyn ResetControl>>,
     /// 当前可用的串口加载器会话（`None` 表示还没有会话可走 UART）。
     pub(crate) loader: Option<Box<dyn LoaderSession>>,
-    /// 下一次打开串口时使用的握手速率：Bootloader 更新成功后切换到新包的
-    /// `download.bootloader_br`，否则保持配置值（旧 Bootloader 115200）。
+    /// 首次连接时要尝试的握手速率（按优先级）；显式 `--loader-baud` 时只有一项。
+    loader_candidates: Vec<u32>,
+    /// 当前/下一次打开串口使用的握手速率：Bootloader 更新成功后切换到新包的
+    /// `download.bootloader_br`。
     loader_baud: u32,
     hello: Option<HelloInfo>,
     /// FEL 通道的 NOR 写入进度（只被 Bootloader 更新器读取）。
@@ -1165,7 +1202,7 @@ impl Session<'_> {
         }
         let channels = self.config.channels;
         if self.controller.is_none() {
-            self.emit(0.0, PROMPT_UART_NO_CONTROLLER);
+            self.emit(0.0, &format!("{PROMPT_UART_NO_CONTROLLER}（本次握手速率 {} 8N1）", self.loader_baud));
             return Ok(());
         }
         self.emit(
@@ -1176,68 +1213,94 @@ impl Session<'_> {
         controller.enter_uart(channels.en, channels.fel, &self.cancel).context("控制器复位到 UART 模式失败")
     }
 
-    /// 在 `uart_timeout` 内反复握手；只有「没有应答」被认为是可恢复的握手失败。
-    fn handshake(&mut self, loader: &mut dyn LoaderSession) -> Result<Handshake> {
-        let deadline = Instant::now() + self.config.uart_timeout;
+    /// 单个握手速率尝试窗口。
+    ///
+    /// 最后一个候选用完整的 `uart_timeout`（人工复位也要留足时间）；前面的候选在
+    /// 自动复位（RTS/控制器）下只需要约 3 秒就能判断，避免为了探测另一个速率等 2 分钟。
+    /// 人工复位没有可观察的复位动作，给 20 秒让人按下复位。
+    fn candidate_window(&self, last: bool) -> Duration {
+        if last {
+            return self.config.uart_timeout;
+        }
+        if self.config.rts_reset.is_some() || self.config.control_port.is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(20)
+        }
+    }
+
+    /// 在 `window` 内持续发 HELLO；只有「没有应答」被认为是可恢复的握手失败。
+    fn handshake(&mut self, loader: &mut dyn LoaderSession, window: Duration) -> Result<Handshake> {
+        check_cancel(&self.cancel)?;
         let rts = match self.config.rts_reset {
             Some(pulse) => format!("RTS 仅在复位时拉高 {} ms", pulse.as_millis()),
             None => "RTS 保持低".to_string(),
         };
-        self.emit(
-            0.0,
-            &format!("在 {} 秒内持续握手（{} 8N1，DTR 低，{rts}）", self.config.uart_timeout.as_secs_f32(), self.config.port),
-        );
-        loop {
-            check_cancel(&self.cancel)?;
-            match loader.hello() {
-                Ok(info) => return Ok(Handshake::Ready(info)),
-                // 协议版本过高/为 0 是兼容性问题：直接返回，绝不降级去动 FEL。
-                Err(error) if is_protocol_error(&error) => return Err(error),
-                Err(error) => {
-                    if Instant::now() >= deadline {
-                        return Ok(Handshake::Missing(error));
-                    }
-                    std::thread::sleep(HANDSHAKE_RETRY);
-                }
-            }
+        self.emit(0.0, &format!("在 {} 秒内持续握手（{} 8N1，DTR 低，{rts}）", window.as_secs_f32(), self.loader_baud));
+        match loader.hello_with_window(window) {
+            Ok(info) => Ok(Handshake::Ready(info)),
+            // 协议版本过高/为 0 是兼容性问题：直接返回，绝不降级去动 FEL。
+            Err(error) if is_protocol_error(&error) => Err(error),
+            Err(error) => Ok(Handshake::Missing(error)),
         }
     }
 
-    /// 握手 → 全量比对 → 需要时更新 Bootloader → 采用会话。
+    /// 按候选速率逐个握手 → 全量比对 → 需要时更新 Bootloader → 采用会话。
     fn connect_uart(&mut self) -> Result<()> {
         let required = self.required;
-        // 先打开串口：端口打不开只是配置错误，直接返回，连复位都不做。
-        // 打开必须先于复位（RTS 脉冲/EN 脉冲），否则复位后到主机开始读之间的 HELLO 会漏掉。
-        let mut loader = self.open_loader()?;
-        self.enter_uart_mode(&mut *loader)?;
-        let ready = match self.handshake(&mut *loader)? {
-            Handshake::Ready(info) => {
-                let partinfo = match loader.partinfo() {
-                    Ok(entries) => entries,
-                    // 能力不足时设备本来就不接受 PARTINFO；交给 assess 报 MissingCapabilities。
-                    Err(_) if !info.supports(CAP_PARTITION) => Vec::new(),
-                    Err(error) => return Err(error.context(PARTINFO_FAILURE)),
-                };
-                Some((info, partinfo))
+        let candidates = self.loader_candidates.clone();
+        let mut found: Option<(Box<dyn LoaderSession>, HelloInfo, Vec<PartitionInfo>)> = None;
+        let mut missing: Option<anyhow::Error> = None;
+        for (index, baud) in candidates.iter().enumerate() {
+            let last = index + 1 == candidates.len();
+            self.loader_baud = *baud;
+            // 先打开串口：端口打不开只是配置错误，直接返回，连复位都不做。
+            // 打开必须先于复位（RTS 脉冲/EN 脉冲），否则复位后到主机开始读之间的 HELLO 会漏掉。
+            let mut loader = self.open_loader()?;
+            self.enter_uart_mode(&mut *loader)?;
+            match self.handshake(&mut *loader, self.candidate_window(last))? {
+                Handshake::Ready(info) => {
+                    let partinfo = match loader.partinfo() {
+                        Ok(entries) => entries,
+                        // 能力不足时设备本来就不接受 PARTINFO；交给 assess 报 MissingCapabilities。
+                        Err(_) if !info.supports(CAP_PARTITION) => Vec::new(),
+                        Err(error) => return Err(error.context(PARTINFO_FAILURE)),
+                    };
+                    found = Some((loader, info, partinfo));
+                    if !last {
+                        self.emit(0.0, &format!("加载器以 {baud} 8N1 握手成功（自动探测）"));
+                    }
+                    break;
+                }
+                Handshake::Missing(error) => {
+                    missing = Some(error);
+                    if !last {
+                        self.emit(0.0, &format!("{baud} 8N1 握手无应答，尝试下一个握手速率"));
+                    }
+                }
             }
-            Handshake::Missing(error) => {
-                self.emit(0.0, &format!("未收到 F101 串口加载器握手（{error:#}）"));
-                None
-            }
-        };
+        }
+
+        if found.is_none() {
+            let error = missing.unwrap_or_else(|| anyhow::anyhow!("未收到 F101 串口加载器握手"));
+            self.emit(0.0, &format!("未收到 F101 串口加载器握手（{error:#}）"));
+        }
 
         let reason = if self.plan.explicit_bootloader {
             Some(UpdateReason::Explicit)
         } else {
-            let state = match &ready {
-                Some((hello, partinfo)) => HandshakeState::Ready { hello, partinfo },
+            let state = match &found {
+                Some((_, info, partinfo)) => HandshakeState::Ready {
+                    hello: info,
+                    partinfo: partinfo.as_slice(),
+                },
                 None => HandshakeState::Missing,
             };
             bootloader::assess(self.package, state, required)
         };
 
         let Some(reason) = reason else {
-            let (info, _) = ready.expect("assess 返回 None 时必然已经握手");
+            let (loader, info, _) = found.expect("assess 返回 None 时必然已经握手");
             return self.adopt_loader(loader, info);
         };
 
@@ -1245,12 +1308,9 @@ impl Session<'_> {
             bail!("{}", bootloader::unauthorized_message(&reason));
         }
 
-        match ready {
-            Some((info, _)) => {
-                self.report.hello_before_fel = Some(HelloRecord::from_hello(info));
-                self.adopt_loader(loader, info)?;
-            }
-            None => drop(loader),
+        if let Some((loader, info, _)) = found {
+            self.report.hello_before_fel = Some(HelloRecord::from_hello(info));
+            self.adopt_loader(loader, info)?;
         }
         let image = self.bootloader_image()?;
         let outcome = bootloader::update(self, &reason, &image)?;
@@ -1271,8 +1331,8 @@ impl Session<'_> {
         self.loader = None;
         let mut loader = self.open_loader()?;
         self.enter_uart_mode(&mut *loader)?;
-        self.emit(0.0, "重新握手：等待 F101 串口加载器 HELLO");
-        let info = match self.handshake(&mut *loader)? {
+        self.emit(0.0, &format!("重新握手：等待 F101 串口加载器 HELLO（{} 8N1）", self.loader_baud));
+        let info = match self.handshake(&mut *loader, self.config.uart_timeout)? {
             Handshake::Ready(info) => info,
             Handshake::Missing(error) => bail!(
                 "{} 秒内没等到 F101 串口加载器重新握手（{error:#}）：请确认设备已复位回 Bootloader",
@@ -2404,7 +2464,7 @@ mod tests {
         F101Options {
             port: "COM36".to_string(),
             baud: DEFAULT_BAUD,
-            loader_baud: DEFAULT_BAUD,
+            loader_baud: Some(DEFAULT_BAUD),
             control_port: control.map(str::to_string),
             rts_reset: None,
             en_channel: 3,
@@ -2421,6 +2481,14 @@ mod tests {
                 commit: Duration::from_millis(20),
                 poll: Duration::from_millis(1),
             },
+        }
+    }
+
+    /// 不指定 `--loader-baud`：由工作流按包内 `bootloader_br` 和回退速率自动探测。
+    fn auto_options(control: Option<&str>) -> F101Options {
+        F101Options {
+            loader_baud: None,
+            ..options(control)
         }
     }
 
@@ -3401,6 +3469,36 @@ mod tests {
         assert_eq!(state.loader_bauds, vec![DEFAULT_BAUD, 6_000_000, 6_000_000]);
     }
 
+    /// 自动探测：包内声明 6 Mbaud，第一个候选不应答时回退 115200，并继续写完 app/script。
+    #[test]
+    fn auto_probe_falls_back_to_115200() {
+        let fixture = Fixture::new();
+        let mut archive = fixture.archive();
+        let mut backend = FakeBackend::new(vec![LoaderScript::missing(), LoaderScript::uart(CAP_PARTITION), LoaderScript::uart(CAP_PARTITION)]);
+        let (progress, _log) = progress_log();
+        let cancel = backend.cancel();
+        let report = execute(
+            &mut backend,
+            F101Request::Run { script_overlay: None },
+            &fixture.package,
+            &mut archive,
+            &auto_options(Some("COM15")),
+            &progress,
+            Arc::clone(&cancel),
+        )
+        .expect("回退 115200 后应当完成");
+
+        let state = backend.log.borrow();
+        assert_eq!(
+            state.loader_bauds,
+            vec![6_000_000, DEFAULT_BAUD, DEFAULT_BAUD],
+            "先试包内 6 Mbaud，再回退 115200；COMMIT 后沿用已确认的 115200"
+        );
+        assert_eq!(partitions(&state), vec!["app", "script"]);
+        assert_eq!(report.hello.expect("回连后的握手").capabilities, CAP_PARTITION);
+        assert!(!report.bootloader_updated, "能力足够时不应更新 Bootloader");
+    }
+
     /// S3/S4 完整 run 一致：只有分区读写也能成功，且完全不碰 FEL。
     #[test]
     fn s3_run_with_only_partition_capability_ignores_res_and_fel() {
@@ -3706,7 +3804,10 @@ mod tests {
 
         let messages = messages(&log);
         for prompt in [PROMPT_UART_NO_CONTROLLER, PROMPT_FEL_MANUAL_ENTER, PROMPT_FEL_MANUAL_RELEASE, PROMPT_FEL_MANUAL_RESET] {
-            assert!(messages.iter().any(|message| message == prompt), "缺少提示 {prompt}：{messages:?}");
+            assert!(
+                messages.iter().any(|message| message == prompt || message.starts_with(prompt)),
+                "缺少提示 {prompt}：{messages:?}"
+            );
         }
         // 松手提示之后必须说明这几秒在等 NOR 恢复（FEL 会短路 NOR 片选）。
         let release = messages.iter().position(|message| message == PROMPT_FEL_MANUAL_RELEASE).expect("松手提示");

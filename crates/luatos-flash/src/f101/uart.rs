@@ -790,13 +790,18 @@ impl<L: UartLink> UartLoader<L> {
         Ok(info)
     }
 
-    /// 在 15 秒窗口内约每 50 毫秒重发 `HELLO`（固定序号 0）。
+    /// 在默认窗口内约每 50 毫秒重发 `HELLO`（固定序号 0）。
+    pub fn hello(&mut self) -> Result<HelloInfo> {
+        self.hello_with_window(self.timing.hello_window)
+    }
+
+    /// 在指定窗口内约每 50 毫秒重发 `HELLO`。
     ///
     /// 返回协议版本、应用上限、已安装大小和能力字；协议版本高于 2 时明确报错，
-    /// 提示升级工具而不是继续猜字段。
-    pub fn hello(&mut self) -> Result<HelloInfo> {
+    /// 提示升级工具而不是继续猜字段。自动探测握手速率时用短窗口快速判断。
+    pub fn hello_with_window(&mut self, window: Duration) -> Result<HelloInfo> {
         let packet = encode_frame(CMD_HELLO, self.session, 0, &[])?;
-        let deadline = Instant::now() + self.timing.hello_window;
+        let deadline = Instant::now() + window;
         loop {
             self.link.write_all(&packet)?;
             self.link.flush()?;
@@ -816,7 +821,7 @@ impl<L: UartLink> UartLoader<L> {
         }
         bail!(
             "{} 秒内未收到 F101 串口加载器的 HELLO 应答（会话 0x{:08X}，序号 0）：请确认目标串口接线与设备已进入 Bootloader；旧 Bootloader 握手为 115200，新 Bootloader 为 6000000（当前按 {} 8N1 握手）",
-            self.timing.hello_window.as_secs_f32(),
+            window.as_secs_f32(),
             self.session,
             self.base_baud
         )
