@@ -65,7 +65,14 @@ impl MixedLogDecoder {
                     if let Some(frame) = SocLogDecoder::decode_one(&candidate) {
                         events.push(MixedLogEvent::Soc(frame));
                     } else {
-                        events.push(MixedLogEvent::Text(candidate[..candidate.len() - 1].to_vec()));
+                        // 合法的文本里可以出现 0xA5（例如日志打印 "left\xa5right"），这种候选原样
+                        // 返回；但高速率下丢字节造成的坏帧全是二进制，不能再当文本输出成乱码。
+                        let body = &candidate[..candidate.len() - 1];
+                        if body.iter().all(|byte| is_text_byte(*byte)) {
+                            events.push(MixedLogEvent::Text(body.to_vec()));
+                        } else {
+                            self.discard_non_text = true;
+                        }
                     }
                     self.candidate = Some(vec![0xA5]);
                     self.recovery = true;
@@ -225,6 +232,14 @@ mod tests {
         let events = decoder.feed(&input);
         assert_eq!(events.iter().filter(|event| matches!(event, MixedLogEvent::Soc(_))).count(), 2);
         assert!(text(&events).is_empty());
+    }
+
+    /// 高速率丢字节造成的坏帧是二进制，不能当成文本打印成乱码；随后正常的文本仍要输出。
+    #[test]
+    fn binary_corrupt_candidate_is_dropped() {
+        let mut decoder = MixedLogDecoder::new();
+        let events = decoder.feed(b"\xa5\x00\x01\x02\x03\xa5after\n");
+        assert_eq!(text(&events), b"after\n");
     }
 
     #[test]

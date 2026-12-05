@@ -159,6 +159,9 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
         match session.write_bootloader_over_uart(image) {
             Ok(report) => {
                 session.emit(0.0, "Bootloader 已通过 UART 维护写更新，重新握手核对");
+                // 旧 Bootloader 是 115200 握手，包内的新 Bootloader 可能是 6000000；
+                // 回连必须按新包的 download.bootloader_br，否则一定收不到 HELLO。
+                session.adopt_package_loader_baud();
                 match session.reconnect_loader() {
                     Ok(()) => {
                         // 握手成功：能力够不够、几何一致不一致都交给 assess，避免被误判成
@@ -222,6 +225,8 @@ pub(crate) fn update(session: &mut crate::f101::workflow::Session<'_>, reason: &
     }
     // 只回连、不做能力门禁：能力仍缺要由下面的 assess 报出来，不能报成「重新握手失败」。
     // 走到这里 FEL 已经写完并整包读回校验过，不能再说「FEL 也未成功」。
+    // FEL 只写 NOR，回连时的握手速率由包内新 Bootloader 的 download.bootloader_br 决定。
+    session.adopt_package_loader_baud();
     session.reconnect_loader().map_err(|error| error.context(BOOTLOADER_WRITTEN_NO_UART))?;
     if let Some(still) = session.reassess()? {
         anyhow::bail!("FEL 更新 Bootloader 后加载器仍不满足要求（{}）：不再二次写入，请人工检查设备", describe(&still));

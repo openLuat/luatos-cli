@@ -289,7 +289,7 @@ JSON 输出为统一信封 `{ "status": "ok", "command": "...", "data": { ... } 
 | EC618 / Air780E / Air780EG | EC618 | ✅ | ✅ | — | ✅ | 二进制 | — | ✅ |
 | Air724UG | RDA8910 | ✅ | ✅ | — | ✅ | 二进制 | — | — |
 | Air8609W(D126) | D126 | ✅(USB) | ✅ | ✅ | ✅ | 文本 | 分区读回 | — |
-| F101S3 / F101S4 | F101 | ✅(UART + USB FEL) | ✅ | ✅ | — | 文本(115200) | — | — |
+| F101S3 / F101S4 | F101 | ✅(UART + USB FEL) | ✅ | ✅ | — | 二进制 SOC（`user.log_br`，新 SDK 6M） | — | ✅ `log ramdump` |
 
 F101 的 Bootloader 有两个通道、S3/S4 完全相同:握手成功后一次性全量比对 `PARTINFO` 与包内 `partitions.json`,任一分区 offset/size 不符或包内分区在设备上缺项即判定需要更新(设备多出的条目不算不一致);已授权(`--update-bootloader`,或显式 `flash bootloader`)时先发 `MAINTAIN(4)` 做 UART 维护写,设备侧失败再降级 USB FEL,主机侧校验失败(包内 SHA-256、容量、eGON 结构)直接报错、不碰 FEL;`flash bootloader` 省略 `--port` 时直接从 FEL 开始,也接受 `--rts-reset`。S3/S4 的完整 `flash run` 写 app(带 `--script` 时再写 script)、只要求分区能力,当前 SDK 的双镜像包(六段布局,没有 `reserved`)可直接 Run;旧布局包(含 `res`/`reserved`)会被判为「分区布局与固件包不一致」,即使授权更新 Bootloader 也会停在「仍不满足要求」,请用新 SDK 重新打包;只有库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式写 `res` 才需要维护能力,workflow 与 CLI 都无写 `res` 入口,`flash-res` 仍不支持。每个分区 `COMMIT` 成功后设备只接受 `RESET`(约 2 秒后自动启动),所以工具会在写下一个分区前重新打开串口、复位并重新握手——没有控制器时每次都会提示人工复位(窗口 120 秒),把串口 RTS 接 RESET、DTR 不接则可用 `--rts-reset` 自动复位(与 `--control-port` 互斥)。**2026-12-01 F101S4 + `--rts-reset` 已在 COM38 完成真机验收**(只写 app/script、Bootloader 未改动、无 FEL,捕获匹配 `source_id` 的 `F101_CSDK_BOOT`/`F101_CSDK_READY`);现场有 `LittleFS mount failed (-84)` 警告,文件系统未验证;S3 未做本轮回归;六段布局与双通道更新尚无真机验收。详见 `guide model --model f101`。
 

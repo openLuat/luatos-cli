@@ -47,6 +47,14 @@ All notable changes to this project will be documented in this file.
 - 验证状态：S3 的 2026-11-30 真机记录（旧版含 `res` 包）保持不变；**F101S4 与 `--rts-reset` 已于 2026-12-01 在 COM38 完成真机验收**（见下方「真机验收」条目），S3 未做本轮回归。
 - 验证状态（2026-12-02，COM37/CH343，目标板 F101S4）：按标准包 `LuatOS-SoC_V1001_F101S4_101.soc` 执行 `flash run --port COM37 --rts-reset --baud 2000000`，RTS 复位进入 Bootloader 握手、app（deflate + 整区读回）与 script（整区读回）写入、每次 `COMMIT` 后重连复位、启动证据（`source=d456667e…` + `LuatOS@F101S4` 版本行）全部通过；随后用不含 `F101_CSDK_READY` 的自定义脚本再跑一次 `flash run --script`，启动核对由 `LuatOS@` 版本行成立，串口抓包确认自定义脚本已执行；最后用 `flash script` 恢复包内默认脚本。
 
+#### F101 固件包 6 Mbaud、SOC 日志与 ramdump（2026-12-05）
+
+- `.soc` 解析新增 `download.bootloader_br` 与 `download.force_br`：前者是包内 Bootloader 的握手/日志速率（新 SDK 6000000，旧包缺省 115200），后者是握手后的传输速率。Bootloader 更新成功后，回连按包声明的 `bootloader_br` 握手，不再固定 115200。
+- 新增 `--loader-baud`（F101 所有刷机入口）：默认 115200 对接当前仍安装的旧 Bootloader；装了新 Bootloader 后可显式传 6000000。传输速率未指定时取包内 `force_br`（新 SDK 6000000），`--baud` 仍可覆盖。握手速率 6 Mbaud 时禁止把传输设回 115200（设备不接受该 BAUD 命令）。
+- 应用日志改为按固件包 `user.log_br` 监听：新 SDK 是 6 Mbaud，日志是 `0xA5` 定界 + `0xA6` 转义 + CRC16/MODBUS 的二进制帧；刷机后 `--tail-log-secs` 此前固定按 115200 文本监听，现走混合解码（纯文本启动行 + SOC 日志帧）。启动核对仍接受纯文本 `F101_CSDK_BOOT source=` 与二进制帧里的 `LuatOS@` 版本行。
+- 新增 `log ramdump --port COM37 --baud 6000000 --out dump [--trigger]`：通过 SOC 日志命令通道读取 `GET_RAMDUMP_INFO(4)` 的两段内存，用 `GET_RAM_DATA(5)` 分块拉取、丢包重试，最后 `SET_RAMDUMP_FINISH(16)` 让设备重启；`--trigger` 会先发 `ASSERT(3)` 制造一次死机，便于验证 crash ramdump。
+- 验证状态：见本轮 COM37 真机记录（旧 Bootloader 115200 握手、传输切 6 Mbaud、应用日志 6 Mbaud 二进制帧、ramdump 全量拉取）。
+
 ### 变更
 
 #### F101：Bootloader 双通道更新与六段分区表

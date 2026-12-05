@@ -39,12 +39,9 @@ pub(crate) fn tail_log_after_flash(soc: &str, port: &str, timeout_secs: u64, for
     let chip = info.chip.chip_type.as_str();
     let family = info.family();
     let (use_binary_log, is_ec718, resolved_log_baud) = cmd_log::resolve_log_mode(chip, info.log_baud_rate());
-    // F101 的目标 UART 就是 115200 8N1 文本控制台，与其它家族的二进制日志口不同。
-    let log_baud = if family == ChipFamily::F101 {
-        luatos_flash::f101::uart::DEFAULT_BAUD
-    } else {
-        resolved_log_baud
-    };
+    // F101 应用日志按固件包 `user.log_br`（新 SDK 是 6000000）输出：Bootloader 握手是
+    // 115200，但启动后要切到应用控制台速率，并且日志是 0xA5 二进制帧与纯文本混合。
+    let log_baud = resolved_log_baud;
     let is_rda8910 = family == ChipFamily::Rda8910;
 
     let log_port: String = if is_ec718 {
@@ -153,6 +150,7 @@ fn family_flash_supported(family: ChipFamily) -> bool {
 ///
 /// 顺序固定为「参数 → 包 → 硬件」，任何配置或包错误都在打开串口之前报出。
 fn f101_prepare(soc: &str, port: &str, reset: &ResetArgs, baud: Option<u32>) -> anyhow::Result<(F101Package, SocArchive, F101Options)> {
+    // 参数校验仍早于读包：RTS/控制器互斥、非法速率、同口等配置错误不该先解析归档。
     let options = match baud {
         Some(baud) => reset.f101_options(port).with_baud(baud),
         None => reset.f101_options(port),
@@ -160,6 +158,13 @@ fn f101_prepare(soc: &str, port: &str, reset: &ResetArgs, baud: Option<u32>) -> 
     options.validate().context("F101 参数校验失败")?;
     let mut archive = SocArchive::open(soc).context("打开 F101 .soc 失败")?;
     let package = F101Package::load(&mut archive).context("加载 F101 固件包失败")?;
+    // 传输速率默认取固件包的 download.force_br（新 SDK 是 6000000）；握手速率仍由
+    // --loader-baud 决定（旧 Bootloader 115200，新 Bootloader 6000000）。
+    let options = match baud {
+        Some(_) => options,
+        None => options.with_baud(package.transfer_baud()),
+    };
+    options.validate().context("F101 参数校验失败")?;
     Ok((package, archive, options))
 }
 
@@ -363,6 +368,9 @@ fn f101_flash_partition(
     options.validate().context("F101 参数校验失败")?;
     let mut archive = SocArchive::open(soc).context("打开 F101 .soc 失败")?;
     let package = F101Package::load(&mut archive).context("加载 F101 固件包失败")?;
+    // 分区命令没有 --baud：传输速率取固件包的 download.force_br，握手速率取 --loader-baud。
+    let options = options.with_baud(package.transfer_baud());
+    options.validate().context("F101 参数校验失败")?;
 
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     event::install_cancel_handler(format, &command, &cancel);
@@ -433,6 +441,17 @@ pub fn cmd_flash_bootloader(soc: &str, port: Option<&str>, step: u8, format: &Ou
     let mut archive = SocArchive::open(soc).context("打开 F101 .soc 失败")?;
     let package = F101Package::load(&mut archive).context("加载 F101 固件包失败")?;
     package.require_image("bootloader").context("F101 固件包缺少 bootloader 镜像")?;
+    // 握手后按包内 force_br 传输；Bootloader 更新完成后的回连速率由包内 bootloader_br 决定。
+    // 选项已经在读包之前校验过一次，这里只把传输速率换成固件包声明的值。
+    let options = options.with_baud(package.transfer_baud());
+    match port {
+        Some(_) => {
+            options.validate().context("F101 参数校验失败")?;
+        }
+        None => {
+            options.validate_bootloader_only().context("F101 Bootloader 参数校验失败")?;
+        }
+    }
 
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     event::install_cancel_handler(format, command, &cancel);

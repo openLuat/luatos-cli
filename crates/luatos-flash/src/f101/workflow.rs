@@ -108,6 +108,11 @@ pub struct F101Options {
     pub port: String,
     /// 握手后的传输速率；默认 115200，允许 1/2/6 Mbps。
     pub baud: u32,
+    /// 串口加载器的握手速率：旧 Bootloader 115200，新 Bootloader 6000000。
+    ///
+    /// 这是**设备上已经安装的** Bootloader 的速率，不是固件包 `download.bootloader_br`
+    /// （那是包内新 Bootloader 装好之后的速率）。缺省为 [`DEFAULT_BAUD`]。
+    pub loader_baud: u32,
     /// 外部光耦控制器串口（9600 8N1）；`None` 表示人工复位/进 FEL。
     pub control_port: Option<String>,
     /// 目标串口 RTS→RESET 复位的脉宽；`Some` 时同一 UART 上脉冲 RTS（与 `control_port` 互斥）。
@@ -135,6 +140,7 @@ impl Default for F101Options {
         Self {
             port: String::new(),
             baud: DEFAULT_BAUD,
+            loader_baud: DEFAULT_BAUD,
             control_port: None,
             rts_reset: None,
             en_channel: DEFAULT_EN_CHANNEL,
@@ -170,6 +176,12 @@ impl F101Options {
         self
     }
 
+    /// 设置串口加载器的握手速率（旧 Bootloader 115200，新 Bootloader 6000000）。
+    pub fn with_loader_baud(mut self, baud: u32) -> Self {
+        self.loader_baud = baud;
+        self
+    }
+
     /// 校验并生成不可变配置；所有格式错误都在访问硬件之前报出。
     pub fn validate(&self) -> Result<F101Config> {
         self.validate_with_port(true)
@@ -190,7 +202,7 @@ impl F101Options {
         if let Some(control) = &control_port {
             ensure!(
                 !control.eq_ignore_ascii_case(port),
-                "控制器串口与目标串口不能是同一个端口（{port}）：控制器是 9600 8N1 的光耦板，目标口是 115200 8N1 烧录口"
+                "控制器串口与目标串口不能是同一个端口（{port}）：控制器是 9600 8N1 的光耦板，目标口是串口加载器（115200 或 6000000 8N1）"
             );
         }
         let rts_reset = self.rts_reset;
@@ -205,6 +217,17 @@ impl F101Options {
             SUPPORTED_BAUDS.contains(&self.baud),
             "不支持的 F101 串口速率 {}（仅支持 115200、1000000、2000000、6000000）",
             self.baud
+        );
+        ensure!(
+            SUPPORTED_BAUDS.contains(&self.loader_baud),
+            "不支持的 F101 加载器握手速率 {}（仅支持 115200、1000000、2000000、6000000）",
+            self.loader_baud
+        );
+        // 新 Bootloader 以 6 Mbaud 握手后不接受 BAUD 切回 115200；直接报出配置矛盾。
+        ensure!(
+            self.loader_baud == DEFAULT_BAUD || self.baud != DEFAULT_BAUD,
+            "F101 加载器以 {} 握手时不能把传输速率设为 115200（设备不接受 BAUD 切回 115200）",
+            self.loader_baud
         );
         let channels = ChannelPair::new(self.en_channel, self.fel_channel)?;
         let fel_device = self
@@ -222,6 +245,7 @@ impl F101Options {
         Ok(F101Config {
             port: port.to_string(),
             baud: self.baud,
+            loader_baud: self.loader_baud,
             control_port,
             rts_reset,
             channels,
@@ -242,6 +266,8 @@ pub struct F101Config {
     pub port: String,
     /// 传输速率。
     pub baud: u32,
+    /// 串口加载器握手速率（设备上已安装的 Bootloader）。
+    pub loader_baud: u32,
     /// 控制器串口。
     pub control_port: Option<String>,
     /// 目标串口 RTS 复位脉宽（`None` 表示不启用）。
@@ -547,8 +573,8 @@ pub struct FelIdentity {
 
 /// 编排依赖的硬件后端。生产实现是 [`F101Hardware`]，测试注入内存状态机。
 pub trait FlashBackend {
-    /// 打开目标 UART（固定 115200 8N1 握手）并返回加载器会话。
-    fn open_loader(&mut self, port: &str, timing: &UartTiming) -> Result<Box<dyn LoaderSession>>;
+    /// 以 `baud`（设备上已安装的 Bootloader 握手速率）打开目标 UART 并返回加载器会话。
+    fn open_loader(&mut self, port: &str, baud: u32, timing: &UartTiming) -> Result<Box<dyn LoaderSession>>;
     /// 打开控制器串口（9600 8N1）。
     fn open_controller(&mut self, port: &str) -> Result<Box<dyn ResetControl>>;
     /// 当前能否枚举并握手到 F101 FEL 设备（`1f3a:efe8`）。只读，不做任何写操作。
@@ -592,9 +618,9 @@ pub trait LoaderSession {
 pub struct F101Hardware;
 
 impl FlashBackend for F101Hardware {
-    fn open_loader(&mut self, port: &str, timing: &UartTiming) -> Result<Box<dyn LoaderSession>> {
-        let link = SerialLink::open(port, DEFAULT_BAUD).with_context(|| format!("打开 F101 目标串口 {port} 失败"))?;
-        Ok(Box::new(UartLoader::with_timing(link, timing.clone())))
+    fn open_loader(&mut self, port: &str, baud: u32, timing: &UartTiming) -> Result<Box<dyn LoaderSession>> {
+        let link = SerialLink::open(port, baud).with_context(|| format!("以 {baud} 8N1 打开 F101 目标串口 {port} 失败"))?;
+        Ok(Box::new(UartLoader::with_timing_baud(link, baud, timing.clone())))
     }
 
     fn open_controller(&mut self, port: &str) -> Result<Box<dyn ResetControl>> {
@@ -870,6 +896,7 @@ pub fn execute(
         plan,
         controller,
         loader: None,
+        loader_baud: config.loader_baud,
         hello: None,
         nor_write: NorWrite::NotStarted,
         report: &mut report,
@@ -1016,6 +1043,9 @@ pub(crate) struct Session<'a> {
     controller: Option<Box<dyn ResetControl>>,
     /// 当前可用的串口加载器会话（`None` 表示还没有会话可走 UART）。
     pub(crate) loader: Option<Box<dyn LoaderSession>>,
+    /// 下一次打开串口时使用的握手速率：Bootloader 更新成功后切换到新包的
+    /// `download.bootloader_br`，否则保持配置值（旧 Bootloader 115200）。
+    loader_baud: u32,
     hello: Option<HelloInfo>,
     /// FEL 通道的 NOR 写入进度（只被 Bootloader 更新器读取）。
     nor_write: NorWrite,
@@ -1111,7 +1141,15 @@ impl Session<'_> {
     }
 
     fn open_loader(&mut self) -> Result<Box<dyn LoaderSession>> {
-        self.backend.open_loader(&self.config.port, &self.config.timing).context("打开 F101 目标串口失败")
+        self.backend
+            .open_loader(&self.config.port, self.loader_baud, &self.config.timing)
+            .context("打开 F101 目标串口失败")
+    }
+
+    /// Bootloader 更新成功后，设备上的加载器已经换成包内版本：后续回连
+    /// 必须按包声明的 `download.bootloader_br` 握手，而不是旧 Bootloader 的速率。
+    pub(crate) fn adopt_package_loader_baud(&mut self) {
+        self.loader_baud = self.package.bootloader_baud();
     }
 
     /// 让设备回到 Bootloader UART：配置了 RTS 就在同一条 UART 上脉冲目标串口 RTS，
@@ -1279,15 +1317,26 @@ impl Session<'_> {
         &self.config.port
     }
 
+    /// 实际使用的传输速率。
+    ///
+    /// 新 Bootloader 以 6 Mbaud 握手后不接受 BAUD 切回 115200；这种情况下配置里的
+    /// 默认 115200 不能照搬，直接沿用握手速率。显式配置 1/2/6 Mbaud 时仍按配置切速。
+    fn effective_baud(&self) -> u32 {
+        if self.loader_baud != DEFAULT_BAUD && self.config.baud == DEFAULT_BAUD {
+            self.loader_baud
+        } else {
+            self.config.baud
+        }
+    }
+
     /// 采用已握手的加载器：切速并记录证据。
     fn adopt_loader(&mut self, mut loader: Box<dyn LoaderSession>, info: HelloInfo) -> Result<()> {
-        loader.select_baud(self.config.baud).context("切换 F101 串口速率失败")?;
+        let baud = self.effective_baud();
+        loader.select_baud(baud).context("切换 F101 串口速率失败")?;
+        self.report.baud = baud;
         self.emit(
             0.0,
-            &format!(
-                "F101 串口加载器就绪：协议 v{}，能力字 0x{:08X}，速率 {}",
-                info.protocol_version, info.capabilities, self.config.baud
-            ),
+            &format!("F101 串口加载器就绪：协议 v{}，能力字 0x{:08X}，速率 {}", info.protocol_version, info.capabilities, baud),
         );
         self.report.hello = Some(HelloRecord::from_hello(info));
         self.loader = Some(loader);
@@ -1745,7 +1794,8 @@ mod tests {
                 "chip": {"type": chip_type},
                 "rom": {"file": "app.img"},
                 "script": {"file": "script.bin", "lua": "5.3", "bitw": 64, "use-luac": true, "use-debug": true},
-                "download": {"bl_addr": "0", "app_addr": "20000", "script_addr": "3A0000"},
+                "download": {"bl_addr": "0", "app_addr": "20000", "script_addr": "3A0000",
+                             "bootloader_br": "6000000", "force_br": "6000000"},
                 "user": {"log_br": log_br.to_string(), "type": "soc"},
             });
 
@@ -1928,6 +1978,8 @@ mod tests {
     #[derive(Default)]
     struct Log {
         loader_opens: usize,
+        /// 每次打开串口时使用的握手速率。
+        loader_bauds: Vec<u32>,
         controller_opens: usize,
         hello_calls: usize,
         bauds: Vec<u32>,
@@ -2008,11 +2060,12 @@ mod tests {
     }
 
     impl FlashBackend for FakeBackend {
-        fn open_loader(&mut self, _port: &str, _timing: &UartTiming) -> Result<Box<dyn LoaderSession>> {
+        fn open_loader(&mut self, _port: &str, baud: u32, _timing: &UartTiming) -> Result<Box<dyn LoaderSession>> {
             let script = self.next_script();
             let session_id = {
                 let mut log = self.log.borrow_mut();
                 log.loader_opens += 1;
+                log.loader_bauds.push(baud);
                 log.next_session += 1;
                 let session_id = log.next_session;
                 // 真机 `main.c`：换会话号只让旧会话失效（旧会话的帧被忽略），`HELLO` 不清 `phase`。
@@ -2351,6 +2404,7 @@ mod tests {
         F101Options {
             port: "COM36".to_string(),
             baud: DEFAULT_BAUD,
+            loader_baud: DEFAULT_BAUD,
             control_port: control.map(str::to_string),
             rts_reset: None,
             en_channel: 3,
@@ -2560,7 +2614,7 @@ mod tests {
         let mut backend = FakeBackend::new(vec![LoaderScript::uart(FULL_CAPABILITIES)]);
         let (progress, _log) = progress_log();
         let cancel = backend.cancel();
-        let mut loader = backend.open_loader("COM36", &UartTiming::default()).expect("打开会话");
+        let mut loader = backend.open_loader("COM36", DEFAULT_BAUD, &UartTiming::default()).expect("打开会话");
         loader.hello().expect("握手");
         loader.write_partition(&fixture.package, "app", &fixture.app, &progress, &cancel).expect("写 app");
         let error = loader
@@ -3342,6 +3396,9 @@ mod tests {
         assert!(state.bootloader_flashes.is_empty(), "UART 成功时不得碰 FEL");
         assert_eq!(partitions(&state), vec!["app", "script"]);
         assert_eq!(state.loader_opens, 3, "低能力会话 + 维护写后回连 + app COMMIT 后重连");
+        // 第一次用旧 Bootloader 的 115200；包内新 Bootloader 声明 6 Mbaud，维护写后的
+        // 回连和 app COMMIT 后的重连都必须按新速率打开，不能继续 115200。
+        assert_eq!(state.loader_bauds, vec![DEFAULT_BAUD, 6_000_000, 6_000_000]);
     }
 
     /// S3/S4 完整 run 一致：只有分区读写也能成功，且完全不碰 FEL。
@@ -4595,12 +4652,12 @@ mod tests {
         // 有控制器：只有 EN ON（ctl:3:on）才算复位，`open_loader` 不得代替复位。
         let mut controller = backend.open_controller("COM15").expect("打开控制器");
 
-        let mut loader = backend.open_loader("COM36", &UartTiming::default()).expect("打开会话");
+        let mut loader = backend.open_loader("COM36", DEFAULT_BAUD, &UartTiming::default()).expect("打开会话");
         loader.hello().expect("握手");
         loader.write_partition(&fixture.package, "app", &fixture.app, &progress, &cancel).expect("写 app");
         drop(loader);
 
-        let mut reopened = backend.open_loader("COM36", &UartTiming::default()).expect("重新打开会话");
+        let mut reopened = backend.open_loader("COM36", DEFAULT_BAUD, &UartTiming::default()).expect("重新打开会话");
         reopened.hello().expect("同一会话的新 HELLO 仍会应答");
         let error = reopened
             .write_partition(&fixture.package, "script", &fixture.script, &progress, &cancel)

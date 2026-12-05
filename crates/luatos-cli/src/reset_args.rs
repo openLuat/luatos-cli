@@ -49,6 +49,10 @@ pub struct ResetArgs {
     /// F101: 授权在检测到需要时更新 Bootloader（先 UART 维护写，失败降级 FEL）
     #[arg(long)]
     pub update_bootloader: bool,
+
+    /// F101: 串口加载器握手波特率；旧 Bootloader 用 115200（默认），新 SDK Bootloader 用 6000000
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub loader_baud: Option<u32>,
 }
 
 impl Default for ResetArgs {
@@ -63,6 +67,7 @@ impl Default for ResetArgs {
             fel_channel: DEFAULT_FEL_CHANNEL,
             fel_device: F101_FEL_DEVICE_AUTO.to_string(),
             update_bootloader: false,
+            loader_baud: None,
         }
     }
 }
@@ -74,8 +79,13 @@ impl ResetArgs {
     /// 保持 `None`，仍由控制器 EN 通道或人工复位。速率、超时与主机时序取
     /// [`F101Options::default`]；调用方可继续用 builder 覆盖。
     pub fn f101_options(&self, port: &str) -> F101Options {
+        let loader_baud = self.loader_baud.unwrap_or(luatos_flash::f101::uart::DEFAULT_BAUD);
         F101Options {
             port: port.trim().to_string(),
+            // 显式指定新 Bootloader 的握手速率时，传输默认沿用同一速率；固件包加载后
+            // 仍会被 `download.force_br` 覆盖。
+            baud: loader_baud,
+            loader_baud,
             control_port: self.control_port.clone(),
             rts_reset: self.rts_reset.then(|| Duration::from_millis(self.rts_reset_ms)),
             en_channel: self.en_channel,
@@ -212,6 +222,26 @@ mod tests {
         let cmd = parse(&[]).unwrap();
         assert_eq!(cmd.reset.f101_options("COM38").rts_reset, None);
         assert_eq!(cmd.reset.f101_bootloader_options().rts_reset, None);
+    }
+
+    /// `--loader-baud` 默认 115200（旧 Bootloader），显式值原样进入 F101Options。
+    #[test]
+    fn f101_loader_baud_reaches_options() {
+        let cmd = parse(&[]).unwrap();
+        assert_eq!(cmd.reset.loader_baud, None);
+        assert_eq!(cmd.reset.f101_options("COM37").loader_baud, 115_200);
+
+        let cmd = parse(&["--loader-baud", "6000000"]).unwrap();
+        assert_eq!(cmd.reset.loader_baud, Some(6_000_000));
+        assert_eq!(cmd.reset.f101_options("COM37").loader_baud, 6_000_000);
+        // 显式给 6 Mbaud 握手时，裸选项的传输速率也默认 6 Mbaud（之后仍会被
+        // 固件包的 download.force_br 覆盖），不会触发「不能切回 115200」的校验。
+        assert_eq!(cmd.reset.f101_options("COM37").baud, 6_000_000);
+        assert!(cmd.reset.f101_options("COM37").validate().is_ok());
+
+        let bad = parse(&["--loader-baud", "9600"]).unwrap();
+        let error = format!("{:#}", bad.reset.f101_options("COM37").validate().unwrap_err());
+        assert!(error.contains("不支持的 F101") && error.contains("9600"), "{error}");
     }
 
     /// `--update-bootloader` 默认关闭，开启后原样进入 F101Options。

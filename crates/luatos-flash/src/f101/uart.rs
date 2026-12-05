@@ -1,4 +1,5 @@
-//! F101S3/S4 串口加载器协议（当前加载器接线 UART1 PB0/PB1，115200 8N1，无流控）。
+//! F101S3/S4 串口加载器协议（DBG_UART，8N1、无流控；旧 Bootloader 115200 握手，
+//! 新 SDK Bootloader 6000000，传输档位 1/2/6 Mbps）。
 //!
 //! 线路帧为 `00 | COBS(version/command/length/session/sequence/payload/CRC32) | 00`：
 //! 帧格式版本固定 `1`，多字节整数小端，CRC-32/IEEE 覆盖帧头与载荷（不含 CRC 字段），
@@ -438,7 +439,7 @@ pub trait UartLink {
     }
 }
 
-/// 生产用串口适配：115200 8N1、无流控；DTR 恒为低，RTS 默认低、只在配置 RTS 复位时脉冲。
+/// 生产用串口适配：8N1、无流控；DTR 恒为低，RTS 默认低、只在配置 RTS 复位时脉冲。
 pub struct SerialLink {
     port: Box<dyn serialport::SerialPort>,
 }
@@ -698,7 +699,10 @@ pub struct UartLoader<L: UartLink = SerialLink> {
     link: L,
     session: u32,
     sequence: u32,
+    /// 当前主机侧波特率（握手后可能切到传输档位或应用控制台速率）。
     baud: u32,
+    /// 加载器复位后回到的握手波特率：旧 Bootloader 115200，新 Bootloader 6000000。
+    base_baud: u32,
     timing: UartTiming,
     hello: Option<HelloInfo>,
     /// 已收到但未切分的字节。
@@ -708,26 +712,45 @@ pub struct UartLoader<L: UartLink = SerialLink> {
 }
 
 impl UartLoader<SerialLink> {
-    /// 以 115200 打开串口（8N1、无流控、DTR/RTS=false；RTS 只在 RTS 复位时脉冲）。
+    /// 以 115200（旧 Bootloader）打开串口。
     pub fn open(port_name: &str) -> Result<Self> {
-        let link = SerialLink::open(port_name, DEFAULT_BAUD)?;
-        Ok(Self::with_link(link))
+        Self::open_with_baud(port_name, DEFAULT_BAUD)
+    }
+
+    /// 以指定握手速率打开串口（8N1、无流控、DTR/RTS=false；RTS 只在 RTS 复位时脉冲）。
+    ///
+    /// 新 SDK 的 Bootloader 以 6 Mbaud 握手/打印，旧 Bootloader 固定 115200；
+    /// 速率必须按**设备上实际安装的** Bootloader 选择。
+    pub fn open_with_baud(port_name: &str, baud: u32) -> Result<Self> {
+        let link = SerialLink::open(port_name, baud)?;
+        Ok(Self::with_link_baud(link, baud))
     }
 }
 
 impl<L: UartLink> UartLoader<L> {
-    /// 在任意 [`UartLink`] 上建立会话（默认超时）；会话号随机生成且非零。
+    /// 在任意 [`UartLink`] 上建立会话（默认超时，115200 握手）；会话号随机生成且非零。
     pub fn with_link(link: L) -> Self {
-        Self::with_timing(link, UartTiming::default())
+        Self::with_link_baud(link, DEFAULT_BAUD)
     }
 
-    /// 在任意 [`UartLink`] 上建立会话并指定超时节奏。
+    /// 在任意 [`UartLink`] 上以指定握手速率建立会话。
+    pub fn with_link_baud(link: L, baud: u32) -> Self {
+        Self::with_timing_baud(link, baud, UartTiming::default())
+    }
+
+    /// 在任意 [`UartLink`] 上建立会话并指定超时节奏（115200 握手）。
     pub fn with_timing(link: L, timing: UartTiming) -> Self {
+        Self::with_timing_baud(link, DEFAULT_BAUD, timing)
+    }
+
+    /// 在任意 [`UartLink`] 上以指定握手速率建立会话并指定超时节奏。
+    pub fn with_timing_baud(link: L, baud: u32, timing: UartTiming) -> Self {
         Self {
             link,
             session: new_session(),
             sequence: 0,
-            baud: DEFAULT_BAUD,
+            baud,
+            base_baud: baud,
             timing,
             hello: None,
             pending: Vec::new(),
@@ -792,20 +815,22 @@ impl<L: UartLink> UartLoader<L> {
             }
         }
         bail!(
-            "{} 秒内未收到 F101 串口加载器的 HELLO 应答（会话 0x{:08X}，序号 0）：请确认 UART1（PB0/PB1）接线、设备已进入 Bootloader 且串口为 115200 8N1",
+            "{} 秒内未收到 F101 串口加载器的 HELLO 应答（会话 0x{:08X}，序号 0）：请确认目标串口接线与设备已进入 Bootloader；旧 Bootloader 握手为 115200，新 Bootloader 为 6000000（当前按 {} 8N1 握手）",
             self.timing.hello_window.as_secs_f32(),
-            self.session
+            self.session,
+            self.base_baud
         )
     }
 
     /// 切换传输档位：先在主机侧预检目标速率，再发 BAUD，应答在原速率收到后主机才改速率，
     /// 并用 STATUS 确认会话。
     ///
-    /// 预检（`set_baud(baud)` 后立刻 `set_baud(115200)`）是必要的：如果驱动/适配器不支持
-    /// 目标速率，失败必须发生在**发 BAUD 之前**——否则设备已经切速，主机还停在 115200，
+    /// 预检（`set_baud(baud)` 后立刻切回当前握手速率）是必要的：如果驱动/适配器不支持
+    /// 目标速率，失败必须发生在**发 BAUD 之前**——否则设备已经切速，主机还停在旧速率，
     /// 整条链路就失联了，只能复位重来。
     pub fn select_baud(&mut self, baud: u32) -> Result<()> {
         ensure!(SUPPORTED_BAUDS.contains(&baud), "不支持的 F101 串口速率 {baud}（仅支持 115200、1000000、2000000、6000000）");
+        // 115200 只能出现在复位后的握手上，协议不允许用 BAUD 切回。
         if baud == DEFAULT_BAUD {
             ensure!(
                 self.baud == DEFAULT_BAUD,
@@ -813,14 +838,22 @@ impl<L: UartLink> UartLoader<L> {
             );
             return Ok(());
         }
+        // 新 Bootloader 的握手速率是 6 Mbaud：当前已经在 6 Mbaud 时不用再发 BAUD。
+        if baud == self.base_baud {
+            ensure!(
+                self.baud == self.base_baud,
+                "设备不接受用 BAUD 命令切回握手速率 {}：请复位后重新握手（wait_for_boot 会先切到固件包声明的控制台速率）",
+                self.base_baud
+            );
+            return Ok(());
+        }
         if baud == self.baud {
             return Ok(());
         }
         // 预检：能切过去再切回来，才允许发 BAUD。
+        let base = self.base_baud;
         self.link.set_baud(baud).with_context(|| format!("主机串口不支持 {baud}：速率预检失败，未发送 BAUD 命令"))?;
-        self.link
-            .set_baud(DEFAULT_BAUD)
-            .with_context(|| format!("{baud} 速率预检后切回 {DEFAULT_BAUD} 失败：未发送 BAUD 命令"))?;
+        self.link.set_baud(base).with_context(|| format!("{baud} 速率预检后切回 {base} 失败：未发送 BAUD 命令"))?;
         let payload = baud.to_le_bytes();
         let body = self.exchange(CMD_BAUD, &payload, self.timing.response, NORMAL_ATTEMPTS, None)?;
         ensure!(body.len() == payload.len() && body == payload, "F101 加载器未接受 {baud} 速率（应答载荷 {:02X?}）", body);
@@ -828,24 +861,26 @@ impl<L: UartLink> UartLoader<L> {
         self.baud = baud;
         // 旧速率下的残留字节在新速率上没有意义。
         self.pending.clear();
-        self.status().context("切速后确认会话失败（请复位后从 115200 重新握手）")?;
+        self.status().context("切速后确认会话失败（请复位后从握手速率重新握手）")?;
         Ok(())
     }
 
-    /// 把主机侧速率切回 115200；设备复位/提交完成后本来就回到 115200。
+    /// 把主机侧速率切回加载器复位后的握手速率；设备复位/提交完成后本来就回到该速率。
     pub fn restore_default_baud(&mut self) -> Result<()> {
-        if self.baud == DEFAULT_BAUD {
+        if self.baud == self.base_baud {
             return Ok(());
         }
-        self.link.set_baud(DEFAULT_BAUD).context("切换回 115200 失败")?;
-        self.baud = DEFAULT_BAUD;
+        let base = self.base_baud;
+        self.link.set_baud(base).with_context(|| format!("切换回握手速率 {base} 失败"))?;
+        self.baud = base;
         self.pending.clear();
         Ok(())
     }
 
     /// 把主机侧切到固件包声明的控制台速率，准备监听启动日志。
     ///
-    /// loader 复位后自己回到 115200，但**应用**的控制台按 `info.json` 的 `user.log_br` 打印
+    /// loader 复位后自己回到握手速率（旧 Bootloader 115200、新 Bootloader 6000000），但
+    /// **应用**的控制台按 `info.json` 的 `user.log_br` 打印
     /// 启动行与就绪证据：只有切到那个速率才看得懂日志，用 115200 只会收到乱码。
     fn switch_console_baud(&mut self, console_baud: u32) -> Result<()> {
         if self.baud == console_baud {
@@ -861,15 +896,15 @@ impl<L: UartLink> UartLoader<L> {
 
     /// 同一条 UART 上的 RTS→RESET 复位（不重开串口、不发 `RESET` 帧）。
     ///
-    /// 先把主机侧切回 115200：loader 复位后就在这个速率上，协议命令必须用它。
+    /// 先把主机侧切回握手速率：loader 复位后就在这个速率上，协议命令必须用它。
     /// 但**应用**的控制台按固件包的 `user.log_br` 输出日志（新 SDK 的 101 包是 6000000），
     /// 所以监听启动日志前还要再切到那个速率，见 [`Self::wait_for_boot`]。
     /// 物理复位让会话缓存（[`Self::hello_info`]）失效：pulse 之后若要再发协议命令，必须重新
     /// `HELLO`；`wait_for_boot` 只读控制台日志，因此启动验证不需要重新握手。
     /// 随后只 pulse 一次 RTS——复位是物理动作，重试反而会把设备按在复位里。
     pub fn rts_reset(&mut self, pulse: Duration) -> Result<()> {
-        self.restore_default_baud().context("RTS 复位前切回 115200 失败")?;
-        // 复位后旧会话、旧速率下的残留字节都不再可信；baud 已是 115200 时 restore 不做清理。
+        self.restore_default_baud().context("RTS 复位前切回握手速率失败")?;
+        // 复位后旧会话、旧速率下的残留字节都不再可信；baud 已是握手速率时 restore 不做清理。
         self.pending.clear();
         self.hello = None;
         self.link.rts_reset(pulse).context("目标串口 RTS 复位失败")
@@ -1070,7 +1105,7 @@ impl<L: UartLink> UartLoader<L> {
     /// 软件复位（watchdog），不操作 PD5；应答只证明设备接受复位。
     pub fn software_reset(&mut self) -> Result<()> {
         self.ensure_capability(CAP_DEVICE_CONTROL, "软件复位")?;
-        // RESET 不自动重发；应答后设备回到 115200 重启。
+        // RESET 不自动重发；应答后设备回到 Bootloader 的握手速率重启。
         self.exchange(CMD_RESET, &[], self.timing.response, ONCE_ONLY, None)?;
         self.restore_default_baud()
     }
@@ -2028,6 +2063,10 @@ mod tests {
         UartLoader::with_timing(fake, test_timing())
     }
 
+    fn loader_with_baud(fake: FakeLoader, baud: u32) -> UartLoader<FakeLoader> {
+        UartLoader::with_timing_baud(fake, baud, test_timing())
+    }
+
     fn collect_progress() -> (ProgressCallback, Arc<Mutex<Vec<FlashProgress>>>) {
         let log = Arc::new(Mutex::new(Vec::new()));
         let sink = log.clone();
@@ -2260,6 +2299,24 @@ mod tests {
         loader.restore_default_baud().expect("切回 115200");
         assert_eq!(loader.current_baud(), DEFAULT_BAUD);
         assert_eq!(loader.link().set_baud_calls, vec![MID_BAUD, DEFAULT_BAUD, MID_BAUD, DEFAULT_BAUD]);
+    }
+
+    /// 新 Bootloader 以 6 Mbaud 握手：预检切回的是 6 Mbaud，复位后也回到 6 Mbaud，
+    /// 而且不能再把 BAUD 切回 115200。
+    #[test]
+    fn select_baud_uses_the_configured_handshake_baud_as_base() {
+        let mut loader = loader_with_baud(FakeLoader::new(), FAST_BAUD);
+        loader.hello().unwrap();
+        loader.select_baud(MID_BAUD).expect("从 6M 切到 2M");
+        assert_eq!(loader.current_baud(), MID_BAUD);
+        assert_eq!(loader.link().set_baud_calls, vec![MID_BAUD, FAST_BAUD, MID_BAUD]);
+
+        let err = format!("{:#}", loader.select_baud(DEFAULT_BAUD).unwrap_err());
+        assert!(err.contains("不接受用 BAUD 命令切回 115200"), "{err}");
+
+        loader.restore_default_baud().expect("切回握手速率");
+        assert_eq!(loader.current_baud(), FAST_BAUD);
+        assert_eq!(loader.link().set_baud_calls, vec![MID_BAUD, FAST_BAUD, MID_BAUD, FAST_BAUD]);
     }
 
     /// 主机不支持目标速率时必须在发 BAUD 之前失败：设备不能先切速。

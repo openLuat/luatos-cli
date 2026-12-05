@@ -19,6 +19,7 @@ mod cmd_hzv;
 mod cmd_log;
 mod cmd_project;
 mod cmd_project_wizard;
+mod cmd_ramdump;
 mod cmd_resource;
 mod cmd_serial;
 mod cmd_soc;
@@ -544,6 +545,39 @@ enum LogCommands {
         /// Path to log file
         path: String,
     },
+    /// F101: 通过 SOC 日志命令通道拉取 ramdump（0xA5 帧 + CRC16/MODBUS）
+    Ramdump {
+        /// 日志/命令口（例如 COM37）
+        #[arg(long)]
+        port: String,
+        /// 应用日志/命令口波特率（新 SDK 默认 6000000）
+        #[arg(long, default_value = "6000000")]
+        baud: u32,
+        /// 输出目录
+        #[arg(long, default_value = "ramdump")]
+        out: String,
+        /// 单条应答超时（毫秒）
+        #[arg(long, default_value = "3000")]
+        timeout_ms: u64,
+        /// 单次 GET_RAM_DATA 长度（设备上限 4096，默认 1024）
+        #[arg(long, default_value = "1024")]
+        chunk: u32,
+        /// 丢包重试次数
+        #[arg(long, default_value = "10")]
+        retry: usize,
+        /// 先发送 ASSERT 制造一次死机，再拉取（测试 crash ramdump 用）
+        #[arg(long)]
+        trigger: bool,
+        /// 设备没有自行重启时，用目标串口 RTS→RESET 脉冲恢复
+        #[arg(long)]
+        rts_reset: bool,
+        /// RTS 复位脉冲宽度（毫秒）
+        #[arg(long, default_value = "100")]
+        rts_reset_ms: u64,
+        /// 额外写一份 JSON 报告
+        #[arg(long)]
+        report: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -965,6 +999,18 @@ fn main() {
             ),
             LogCommands::Record { port, baud, output, json, pcap } => cmd_log::cmd_log_record(&port, baud, &output, json, &pcap, &cli.format),
             LogCommands::Parse { path } => cmd_log::cmd_log_parse(&path, &cli.format),
+            LogCommands::Ramdump {
+                port,
+                baud,
+                out,
+                timeout_ms,
+                chunk,
+                retry,
+                trigger,
+                rts_reset,
+                rts_reset_ms,
+                report,
+            } => cmd_ramdump::run_cli(port, baud, out, timeout_ms, chunk, retry, trigger, rts_reset, rts_reset_ms, report, cli.format),
         },
         Commands::Project { action } => match action {
             ProjectCommands::Wizard {

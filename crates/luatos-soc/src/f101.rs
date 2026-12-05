@@ -38,6 +38,13 @@ pub const F101_DEFAULT_ERASE_SIZE: u64 = 4096;
 ///
 /// 这是 **F101** 的口径；[`SocInfo::log_baud_rate`] 的 921600 缺省属于别的芯片族。
 pub const F101_DEFAULT_LOG_BAUD: u32 = 115_200;
+/// 固件包没有声明 `info.json` 的 `download.bootloader_br` 时，Bootloader 的握手/日志波特率。
+///
+/// 旧 Bootloader（2026-12-04 之前）固定 115200；新 SDK 在 `info.json` 里显式写 6000000。
+/// 这个值描述的是「包内 Bootloader 装好之后」的握手速率，不是当前设备上已经安装的 Bootloader。
+pub const F101_DEFAULT_LOADER_BAUD: u32 = 115_200;
+/// 固件包没有声明 `info.json` 的 `download.force_br` 时，握手后的传输速率。
+pub const F101_DEFAULT_TRANSFER_BAUD: u32 = 115_200;
 
 /// 启动行标记：SDK 把 `F101_CSDK_BOOT board=… model=… source=<id>` 编进 app 镜像的只读段。
 const BOOT_BANNERS: [&[u8]; 2] = [b"F101_CSDK_BOOT", b"F101_BOOT"];
@@ -175,6 +182,10 @@ pub struct F101Package {
     erase_size: u32,
     /// `info.json` 的 `user.log_br`：应用控制台输出启动日志的波特率（缺省 115200）。
     log_baud: u32,
+    /// `info.json` 的 `download.bootloader_br`：包内 Bootloader 的握手/日志波特率（缺省 115200）。
+    bootloader_baud: u32,
+    /// `info.json` 的 `download.force_br`：握手后的传输速率（缺省 115200）。
+    transfer_baud: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     psram: Option<F101Psram>,
     /// `info.json` 的 `script` 段：现场合成 LuaDB 时的镜像名与 VM 参数。
@@ -207,6 +218,8 @@ impl F101Package {
         validate_script_partition(&info, &partitions)?;
         let (images, source_id) = load_images(&info, &partitions, archive)?;
         let log_baud = log_baud(&info);
+        let bootloader_baud = declared_baud(&info, |download| download.bootloader_br.as_deref(), F101_DEFAULT_LOADER_BAUD);
+        let transfer_baud = declared_baud(&info, |download| download.force_br.as_deref(), F101_DEFAULT_TRANSFER_BAUD);
         let script = F101ScriptVm {
             file: info.script.file.clone(),
             bitw: info.script_bitw(),
@@ -219,6 +232,8 @@ impl F101Package {
             flash_size,
             erase_size,
             log_baud,
+            bootloader_baud,
+            transfer_baud,
             psram: layout.psram(),
             script,
             source_id,
@@ -263,6 +278,19 @@ impl F101Package {
     /// loader 复位后回到 115200，但**应用**按这个速率打印启动行与就绪证据。
     pub fn log_baud(&self) -> u32 {
         self.log_baud
+    }
+
+    /// 包内 Bootloader 的握手/日志波特率（`info.json` 的 `download.bootloader_br`，缺省 115200）。
+    ///
+    /// 这是「按本包更新 Bootloader 之后」的速率；当前设备上可能是旧 Bootloader（115200），
+    /// 握手速率必须由调用方按实际安装的 Bootloader 决定，不能直接拿这个值去握手。
+    pub fn bootloader_baud(&self) -> u32 {
+        self.bootloader_baud
+    }
+
+    /// 握手后的传输速率（`info.json` 的 `download.force_br`，缺省 115200）。
+    pub fn transfer_baud(&self) -> u32 {
+        self.transfer_baud
     }
 
     /// PSRAM 参数（未声明时为 `None`）。
@@ -347,6 +375,14 @@ fn log_baud(info: &SocInfo) -> u32 {
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|baud| *baud > 0)
         .unwrap_or(F101_DEFAULT_LOG_BAUD)
+}
+
+/// 取 `info.json` 里某个波特率字段，缺失/非法时回落缺省值。
+fn declared_baud(info: &SocInfo, field: impl Fn(&crate::info::SocDownload) -> Option<&str>, default: u32) -> u32 {
+    field(&info.download)
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|baud| *baud > 0)
+        .unwrap_or(default)
 }
 
 /// 从 app 镜像里提取启动标记 source：SDK 把 `F101_CSDK_BOOT … source=<id>` 作为一段 C
@@ -570,7 +606,7 @@ mod tests {
             "download": {
                 "bl_addr": "0", "app_addr": "20000", "script_addr": "3a0000",
                 "nvm_addr": "ff0000", "fskv_addr": "ff0000", "fs_addr": "c20000",
-                "force_br": "115200"
+                "bootloader_br": "6000000", "force_br": "6000000"
             },
             "fota": {"full_addr": "720000", "fota_len": "500000"}
         })
@@ -887,6 +923,30 @@ mod tests {
         assert_eq!(package.log_baud(), F101_DEFAULT_LOG_BAUD, "非法值回落缺省");
     }
 
+    /// Bootloader 握手/传输波特率取 `download.bootloader_br` / `download.force_br`；
+    /// 旧包没有这两个字段时都回落 115200。
+    #[test]
+    fn loader_and_transfer_baud_come_from_download_fields() {
+        let files = || fixture_files(&app_image(Some(TEST_SOURCE_ID)), Some(&script_image()), Some(&bootloader_image()));
+        let (_file, package) = fixture();
+        assert_eq!(package.bootloader_baud(), 6_000_000, "夹具包声明新 Bootloader 6 Mbaud");
+        assert_eq!(package.transfer_baud(), 6_000_000, "夹具包声明传输 6 Mbaud");
+
+        let mut info = info_json("f101s3");
+        info["download"].as_object_mut().unwrap().remove("bootloader_br");
+        info["download"]["force_br"] = serde_json::json!("115200");
+        let (_file, package) = load_ok(info, partitions_json(), &files());
+        assert_eq!(package.bootloader_baud(), F101_DEFAULT_LOADER_BAUD, "旧包没有 bootloader_br 时用 115200");
+        assert_eq!(package.transfer_baud(), 115_200);
+
+        let mut info = info_json("f101s3");
+        info["download"]["bootloader_br"] = serde_json::json!("not-a-baud");
+        info["download"]["force_br"] = serde_json::json!("0");
+        let (_file, package) = load_ok(info, partitions_json(), &files());
+        assert_eq!(package.bootloader_baud(), F101_DEFAULT_LOADER_BAUD, "非法 bootloader_br 回落缺省");
+        assert_eq!(package.transfer_baud(), F101_DEFAULT_TRANSFER_BAUD, "0 不是合法速率，回落缺省");
+    }
+
     /// 分区里没有镜像的角色（kv/littlefs/upgrade）不会被凭空补一个镜像。
     #[test]
     fn only_role_partitions_carry_images() {
@@ -945,9 +1005,11 @@ mod tests {
         assert_eq!(package.partition("kv").unwrap().end(), 0x1000000);
 
         assert_eq!(package.log_baud(), 6_000_000, "新 SDK 的 101 包把 info.json 的 user.log_br 设成 6000000");
+        assert_eq!(package.bootloader_baud(), 6_000_000, "新 SDK 的 101 包声明 Bootloader 6 Mbaud 握手");
+        assert_eq!(package.transfer_baud(), 6_000_000, "新 SDK 的 101 包声明传输 6 Mbaud");
         let bootloader = package.image_bytes("bootloader", &mut archive).expect("image_bytes");
-        assert_eq!(bootloader.len(), 40960);
-        assert_eq!(package.image("bootloader").unwrap().bytes, 40960);
+        assert_eq!(bootloader.len(), 24576, "新 SDK 的 Bootloader 是 24 KiB");
+        assert_eq!(package.image("bootloader").unwrap().bytes, 24576);
         let app = package.image_bytes("app", &mut archive).expect("app bytes");
         assert!(!app.is_empty());
         // 启动身份来自 app.img 里的启动行，与真机启动日志一致。

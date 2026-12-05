@@ -194,6 +194,9 @@ pub struct SocDownload {
     pub script_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub res_addr: Option<String>,
+    /// F101：Bootloader 的握手与日志波特率（新 SDK 默认 6000000，旧包没有该字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootloader_br: Option<String>,
     pub force_br: Option<String>,
     pub cp_addr: Option<String>,
     pub ap_addr: Option<String>,

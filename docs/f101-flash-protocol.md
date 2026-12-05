@@ -92,8 +92,10 @@ S4 的同一份表只差 `chip.type` 与 `psram_size`（`0x2000000`，32 MiB）�
 
 ### 2.1 物理参数
 
-- 烧录/日志口：UART1（PB0/TX、PB1/RX），3.3 V TTL，共地，TX/RX 交叉。当前 SDK 镜像的应用控制台与加载器都走 UART1；旧 S4 镜像的应用控制台在 DBG UART4（PE2/PE3），串口上只能看到 Bootloader 跳转，需换用当前 SDK 镜像。
-- 默认 115200 8N1，无流控；打开时显式把 DTR 置低、RTS 置为释放（`write_request_to_send(false)`），避免干扰目标复位电路。DTR 全程保持低、**不参与复位**。
+- 烧录/日志口：2026-12-04 起的 SDK 把控制台、Bootloader 协议口和 RTS 复位都放在 **DBG_UART**（PD6/TX、PD7/RX，物理 UART4，台架为 CH343 的 COM37），3.3 V TTL、共地、TX/RX 交叉。旧镜像应用控制台曾在 UART1（PB0/PB1）或 DBG UART4（PE2/PE3），以实际固件的 `verification.json` 为准。
+- 8N1、无流控；打开时显式把 DTR 置低、RTS 置为释放（`write_request_to_send(false)`），避免干扰目标复位电路。DTR 全程保持低、**不参与复位**。
+- **握手速率由设备上已安装的 Bootloader 决定**：2026-12-04 之前的旧 Bootloader 固定 115200；新 SDK 的 Bootloader 用 `info.json` 的 `download.bootloader_br`（当前 6000000）。CLI 默认 115200，可用 `--loader-baud 6000000` 对接新 Bootloader。`download.bootloader_br` 描述的是**包内** Bootloader 装好之后的速率，不能直接拿去和当前旧 Bootloader 握手。
+- 握手后的传输速率默认取 `download.force_br`（新 SDK 6000000，旧包 115200），也可用 `--baud` 覆盖；Bootloader 更新成功后，回连自动改用包内 `download.bootloader_br` 握手。
 - 复位有三种方式：目标串口 **RTS→RESET**（`--rts-reset`，控制线只多接一根 RTS 到 RESET、DTR 不接；RESET 低有效接线已由 2026-12-01 COM38 实测确认。软件侧 **断言 RTS（`write_request_to_send(true)`）→ 保持脉宽（默认 100 ms，`--rts-reset-ms` 可改）→ 释放（`false`）→ `HELLO`**，脉冲与 `HELLO` 在同一个已打开句柄上，中间不重开串口；跨分区重连会先重开串口再在新句柄上脉冲）、外接光耦控制器的 EN 脉冲、人工复位。RTS 与 `--control-port` 互斥；RTS 只能复位到 Bootloader UART，**进不了 FEL**，需要进 FEL 时仍要靠控制器 CH EN/FEL 序列或人工按住 FEL 复位。F101 不使用 `--boot-wait-ms`，复位后的等待由握手窗口与启动标记窗口负责。
 - **RTS 极性分软件与物理两层**：`write_request_to_send(true/false)` 分别是断言/释放 RTS；引脚实际电平由适配器与板级决定。本项目既有约定是 CH340X 一类适配器 **RTS# 反相输出**：断言（`true`）→ 引脚输出低 → 按低有效接线，RESET 被拉低（复位有效）；释放（`false`）→ RTS# 输出高 → RESET 释放。该极性与接线已由 2026-12-01 COM38 真机实测确认（RTS 100 ms 两次成功进入加载器）。
 - 握手成功后可切到 1 Mbps / 2 Mbps / 6 Mbps（见 2.7）。
@@ -190,9 +192,10 @@ S4 的同一份表只差 `chip.type` 与 `psram_size`（`0x2000000`，32 MiB）�
 `BAUD` 载荷是目标速率的 u32 小端，应答必须原样回显同一 4 字节：
 
 - 可切到 `1000000` / `2000000` / `6000000`。
-- 发 `BAUD` 之前先做**主机侧预检**：把主机串口切到目标速率再立刻切回 115200。预检失败（驱动/适配器不支持该速率）时**不发送 `BAUD`**，链路仍停在 115200——否则设备已经切速、主机还在 115200，只能复位重来。
-- `115200` 只能作为握手/回退速率，**不能**用 `BAUD` 切回；设备复位/提交后本来就在 115200，主机侧用 `restore_default_baud` 本地切回。
-- 切速后先丢旧速率残留字节，再用同会话 `STATUS` 确认；确认失败提示复位后从 115200 重新握手。
+- 发 `BAUD` 之前先做**主机侧预检**：把主机串口切到目标速率再立刻切回当前握手速率（旧 Bootloader 115200，新 Bootloader 6000000）。预检失败（驱动/适配器不支持该速率）时**不发送 `BAUD`**，链路仍停在握手速率——否则设备已经切速、主机还停在旧速率，只能复位重来。
+- `115200` 只能作为握手/回退速率，**不能**用 `BAUD` 切回；设备复位/提交后回到各自 Bootloader 的握手速率，主机侧用 `restore_default_baud` 本地切回。
+- 握手已经是 6 Mbaud 时，传输速率不能设成 115200；CLI 在打开硬件前直接拒绝这种组合。
+- 切速后先丢旧速率残留字节，再用同会话 `STATUS` 确认；确认失败提示复位后重新握手。
 - 单帧 `DATA` 载荷：115200 档 1024 字节，高速档 4096 字节，并且不超过设备能力字声明的上限。
 
 ### 2.8 PARTINFO 与分区 ID
@@ -441,7 +444,7 @@ S3 与 S4 走同一份流程，没有型号分支；顺序固定，不因「觉�
 ### 9.4 启动证据
 
 - 同时接受两代标记，`source=` 都必须与 `app.img` 里提取的 `source_id` 完全一致：
-  - 当前 SDK 应用（`projects/luatos/main.c`）：`main` 开头输出 `F101_CSDK_BOOT board=<board> model=<model> source=<source_id>`；标准 `luat_main()` 随后打印 `I/main LuatOS@<型号> base … bsp …`，默认脚本打印 `F101_CSDK_READY`。
+  - 当前 SDK 应用（`projects/luatos/main.c`）：`main` 开头输出纯文本 `F101_CSDK_BOOT board=<board> model=<model> source=<source_id>`；打开 SOC 二进制日志后，标准 `luat_main()` 的 `I/main LuatOS@<型号> base … bsp …` 位于 `0xA5` 帧的 V2 载荷里（文本字面量仍在原始字节流中，工具按原始流即可找到）。新 SDK 不再打印 `F101_CSDK_READY`，`LuatOS@` 版本行是主要就绪证据。
   - 旧 S3 固件：`F101_BOOT ... source=<source_id>`，应用就绪输出 `F101_UART_READY`。
 - 启动行与就绪证据都要各自出现；就绪证据可以是显式标记（前后边界完整的 `F101_CSDK_READY`/`F101_UART_READY`），也可以是 `luat_main()` 的 `LuatOS@` 版本行——用户烧了不含 CSDK 标记的自定义脚本时仍能核对启动。`F101_CSDK_BOOT` 只是启动行，不能当成就绪；`starting at`、HELLO、COMMIT 或其它日志里的 `source=` 也不能顶替启动行。
 - `source=` 与 `source_id` 不一致立即报错，不会因为「加载器接受了镜像」或「标记里出现过任意 source」就放行。
@@ -461,6 +464,27 @@ S3 与 S4 走同一份流程，没有型号分支；顺序固定，不因「觉�
 - 随后在同一条串口句柄上独立 RTS 复位并抓取 15 秒：32 MiB PSRAM 初始化、`starting at`、同一 `source_id` 的 `F101_CSDK_BOOT`、`F101_CSDK_LUA_LOG hello from Lua`、`F101_CSDK_READY` 均出现。
 - 现场警告：`I/storage 101 LittleFS mount failed (-84), preserved`，随后 vfs 提示 `/main.lua` 无挂载匹配，但 Lua 日志与 READY 仍正常出现。**文件系统未验证通过，本次也不修复**。
 - 仅 F101S4 真机，S3 的 2026-11-30 记录保持不变、本轮未做 S3 回归。自动化：`cargo test --workspace` 807 passed / 0 failed，`cargo fmt --all -- --check` 与 release 构建通过；标准 `cargo clippy --workspace -- -D warnings` 仍只被未改动的 `crates/luatos-flash/src/esp32/layout.rs:250`（`chunks_exact_to_as_chunks`）阻塞，放行该单条 lint 后其余通过，**不宣称标准 clippy 全绿**。
+
+### 9.6 应用二进制日志与 ramdump（2026-12-05）
+
+新 SDK 的 `projects/luatos` 默认打开 SOC 二进制日志（`include/f101_soc_log_config.h` 的 `F101_SOC_LOG_ENABLE`）：控制台只保留两条纯文本行（启动身份 `F101_CSDK_BOOT …` 和死机行 `F101_FAIL`），其余都是
+
+```text
+0xA5 + escape(24B 头 + payload + CRC16_LE) + 0xA5
+escape: 0xA5 -> 0xA6 0x01, 0xA6 -> 0xA6 0x02
+CRC16: Modbus 反射多项式 0xA001，初值 0
+头: ms:u64 | address:u32 | len:u32 | cmd:u32 | sn:u16 | type:u8 | cpu:u8
+```
+
+- `cmd == 0` 是日志帧，`type == 3`（V2）的载荷是「格式串 + 原始参数」，主机渲染；`cmd != 0` 是命令帧。
+- 应用日志速率取 `info.json` 的 `user.log_br`（新 SDK 6000000），与 Bootloader 的握手速率分开。`flash run --tail-log-secs` 和 `log view` 都用混合解码：纯文本行照常输出，`0xA5` 帧解码成日志条目。
+- 死机（`panic`/FreeRTOS 异常）后设备进入 ramdump 服务窗口：发 `!!BS` 信标、寄存器与候选回溯；主机拉完后 `SET_RAMDUMP_FINISH` 或 20 秒无活动由设备自行重启。
+- `log ramdump --port COM37 --baud 6000000 --out dump` 按以下顺序工作：
+  1. 可选 `--trigger`：发 `ASSERT(3)`，等待 `!!BS` 并收集死机日志；
+  2. `GET_RAMDUMP_INFO(4)`：返回 2 段 `{address, length}`（镜像/BSS 与 boot 栈/newlib 堆）；
+  3. `GET_RAM_DATA(5)`：按 `--chunk`（默认 1024，设备上限 4096）分块读取，应答的 `address`/`len` 必须匹配，丢包按 `--retry` 重发；
+  4. `SET_RAMDUMP_FINISH(16)`：设备重启；`--trigger` 模式随后等待纯文本 `F101_CSDK_BOOT` 作为重启证据。
+- 每段内存写到 `ramdump_<index>_0x<address>.bin`；报告记录地址、声明长度、实际字节数、是否完成与是否看到重启行。`GET_RAM_DATA` 只接受设备声明的两段区间，不能读任意地址。
 
 ## 10. 默认超时与节奏
 
