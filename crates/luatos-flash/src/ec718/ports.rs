@@ -213,12 +213,13 @@ fn location(name: &str) -> Option<String> {
             }
             if !["IOCalloutDevice", "IODialinDevice"]
                 .iter()
-                .any(|key| property(node.0, key).and_then(|v| v.downcast::<CFString>()).is_some_and(|s| s.to_string() == name))
+                .any(|key| property(node.0, key).and_then(|v| v.downcast::<CFString>()).is_some_and(|s| s == name))
             {
                 continue;
             }
             loop {
-                if IOObjectConformsTo(node.0, c"IOUSBHostDevice".as_ptr()) != 0 || IOObjectConformsTo(node.0, c"IOUSBDevice".as_ptr()) != 0 {
+                // io-kit-sys 将 className 声明为 *mut c_char，这里按只读字符串传入。
+                if IOObjectConformsTo(node.0, c"IOUSBHostDevice".as_ptr().cast_mut()) != 0 || IOObjectConformsTo(node.0, c"IOUSBDevice".as_ptr().cast_mut()) != 0 {
                     return property(node.0, "locationID")?
                         .downcast::<CFNumber>()?
                         .to_i64()
