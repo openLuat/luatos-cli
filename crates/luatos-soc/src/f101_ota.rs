@@ -428,4 +428,146 @@ mod tests {
         let err = build_f101_ota(&[F101OtaEntry::new("script", Vec::new())], &limits(), true).unwrap_err().to_string();
         assert!(err.contains("为空"), "{err}");
     }
+
+    fn refresh_header_crc(image: &mut [u8]) {
+        let mut input = Vec::with_capacity(44);
+        input.extend_from_slice(&image[..32]);
+        input.extend_from_slice(&image[FARD_RECORD..FARD_RECORD + 12]);
+        let crc = crc32fast::hash(&input);
+        image[FARD_RECORD + 12..FARD_RECORD + 16].copy_from_slice(&crc.to_le_bytes());
+    }
+
+    fn all_target_limits() -> F101OtaLimits {
+        let mut partitions = BTreeMap::new();
+        for (name, size) in [("app", 0x38_0000u32), ("script", 0x1000), ("kv", 0x100), ("littlefs", 0x100)] {
+            partitions.insert(name.to_string(), size);
+        }
+        F101OtaLimits { stage_max: 0x4F_F000, partitions }
+    }
+
+    #[test]
+    fn rejects_empty_entries_and_invalid_target_names() {
+        let err = build_f101_ota(&[], &all_target_limits(), true).unwrap_err().to_string();
+        assert!(err.contains("至少需要一个分区条目"), "{err}");
+        for name in ["res", "upgrade", "bootloader", "abcdefghijklmnop", "a/b", "a b"] {
+            let err = build_f101_ota(&[F101OtaEntry::new(name, vec![1])], &all_target_limits(), true).unwrap_err().to_string();
+            assert!(err.contains("不支持目标分区"), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn accepts_all_targets() {
+        let entries = vec![
+            F101OtaEntry::new("app", app_image(0x100)),
+            F101OtaEntry::new("script", b"script".to_vec()),
+            F101OtaEntry::new("kv", b"kv".to_vec()),
+            F101OtaEntry::new("littlefs", b"fs".to_vec()),
+        ];
+        let result = build_f101_ota(&entries, &all_target_limits(), true).unwrap();
+        assert_eq!(result.entries.len(), 4);
+        verify_package(&result.bytes);
+    }
+
+    #[test]
+    fn enforces_partition_and_stage_boundaries() {
+        let mut partitions = BTreeMap::new();
+        partitions.insert("script".to_string(), 64u32);
+        let mut limits = F101OtaLimits { stage_max: 4096, partitions };
+        let ok = build_f101_ota(&[F101OtaEntry::new("script", vec![0u8; 64])], &limits, false).unwrap();
+        assert_eq!(ok.entries[0].raw_len, 64);
+        let err = build_f101_ota(&[F101OtaEntry::new("script", vec![0u8; 65])], &limits, false).unwrap_err().to_string();
+        assert!(err.contains("超出分区容量"), "{err}");
+        let err = build_f101_ota(&[F101OtaEntry::new("kv", vec![1])], &limits, false).unwrap_err().to_string();
+        assert!(err.contains("缺少 kv 分区"), "{err}");
+
+        let script = vec![0u8; 100];
+        let exact = F101_OTA_HEADER_SIZE + F101_OTA_ENTRY_SIZE + script.len();
+        limits.partitions.insert("script".to_string(), 0x1000);
+        limits.stage_max = exact as u32;
+        let result = build_f101_ota(&[F101OtaEntry::new("script", script.clone())], &limits, false).unwrap();
+        assert_eq!(result.bytes.len(), exact);
+        limits.stage_max = (exact - 1) as u32;
+        let err = build_f101_ota(&[F101OtaEntry::new("script", script)], &limits, false).unwrap_err().to_string();
+        assert!(err.contains("暂存区"), "{err}");
+    }
+
+    #[test]
+    fn app_validation_rejects_invalid_header_fields() {
+        let cases: [(usize, u32, &str); 7] = [
+            (0, 0, "不是 FARD 镜像"),
+            (4, 3, "FARD 版本"),
+            (8, 0x4000_0001, "装载地址"),
+            (16, 1, "保留字段"),
+            (24, 1, "保留字段"),
+            (28, 1, "保留字段"),
+            (20, 0x0100_0000, "PSRAM 字段"),
+        ];
+        for (offset, value, expected) in cases {
+            let mut image = app_image(0x100);
+            put_u32(&mut image[offset..offset + 4], value);
+            refresh_header_crc(&mut image);
+            let err = validate_app_image(&image, 0x38_0000).unwrap_err().to_string();
+            assert!(err.contains(expected), "offset {offset}: {err}");
+        }
+        let mut s4 = app_image(0x100);
+        put_u32(&mut s4[20..24], 0x0200_0000);
+        refresh_header_crc(&mut s4);
+        validate_app_image(&s4, 0x38_0000).unwrap();
+    }
+
+    #[test]
+    fn app_validation_rejects_length_and_record_errors() {
+        let base = app_image(0x100);
+        let err = validate_app_image(&base[..FARD_HEADER_SIZE], 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("小于 FARD 头 + 1 字节"), "{err}");
+        let err = validate_app_image(&base[..0x100], 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("小于 FARD 头 + 1 字节"), "{err}");
+        let mut short = base.clone();
+        short.pop();
+        let err = validate_app_image(&short, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("长度"), "{err}");
+        let mut long = base.clone();
+        long.push(0);
+        let err = validate_app_image(&long, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("长度"), "{err}");
+        let mut no_ufw = base.clone();
+        no_ufw[FARD_RECORD] = b'X';
+        let err = validate_app_image(&no_ufw, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("UFW1"), "{err}");
+        let mut no_uok = base.clone();
+        no_uok[FARD_COMMIT_RECORD] = b'X';
+        let err = validate_app_image(&no_uok, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("UOK1"), "{err}");
+        let mut size = base.clone();
+        put_u32(&mut size[FARD_RECORD + 4..FARD_RECORD + 8], 0x101);
+        let err = validate_app_image(&size, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("UFW1 记录长度"), "{err}");
+        let mut header = base.clone();
+        header[FARD_RECORD + 12] ^= 0xFF;
+        let err = validate_app_image(&header, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("UFW1 头 CRC"), "{err}");
+        let mut payload = base.clone();
+        payload[FARD_HEADER_SIZE] ^= 0xFF;
+        let err = validate_app_image(&payload, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("UFW1 负载 CRC"), "{err}");
+        let mut crc = base;
+        crc[FARD_RECORD + 8] ^= 0xFF;
+        let err = validate_app_image(&crc, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("UFW1 负载 CRC"), "{err}");
+    }
+
+    #[test]
+    fn app_validation_enforces_partition_boundaries() {
+        let max_payload = 0x38_0000usize - FARD_HEADER_SIZE;
+        let at_limit = app_image(max_payload);
+        validate_app_image(&at_limit, 0x38_0000).unwrap();
+        let over = app_image(max_payload + 1);
+        let err = validate_app_image(&over, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("超出 app 分区可用容量"), "{err}");
+        let empty = app_image(0);
+        let err = validate_app_image(&empty, 0x38_0000).unwrap_err().to_string();
+        assert!(err.contains("小于 FARD 头 + 1 字节"), "{err}");
+        let err = validate_app_image(&app_image(0x10), FARD_HEADER_SIZE as u32 - 1).unwrap_err().to_string();
+        assert!(err.contains("小于 FARD 头"), "{err}");
+    }
 }

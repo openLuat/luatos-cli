@@ -1663,4 +1663,57 @@ exit 0
         let package = fs::read(&out).unwrap();
         assert_eq!(f101_entry_names(&package), vec!["script"]);
     }
+
+    fn rewrite_f101_soc(soc: &str, tmp: &std::path::Path, name: &str, mutate: impl FnOnce(&std::path::Path)) -> String {
+        let dir = tmp.join(format!("{name}_dir"));
+        let unpacked = luatos_soc::unpack_soc(soc, &dir).unwrap();
+        mutate(&unpacked.dir);
+        let out = tmp.join(format!("{name}.soc"));
+        luatos_soc::pack_soc(&unpacked.dir, &out.to_string_lossy()).unwrap();
+        out.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn f101_fota_ignores_old_soc() {
+        let tmp = tempdir().unwrap();
+        let soc = make_f101_soc(tmp.path(), "f101_old", false);
+        let out = tmp.path().join("f101_fota.bin");
+        cmd_fota_build(&soc, Some(&soc), Some(out.to_str().unwrap()), None, false, false, &OutputFormat::Text).unwrap();
+        let package = fs::read(&out).unwrap();
+        assert_eq!(f101_entry_names(&package), vec!["app"]);
+    }
+
+    #[test]
+    fn f101_fota_rejects_bad_app_record_in_soc() {
+        let tmp = tempdir().unwrap();
+        let soc = make_f101_soc(tmp.path(), "f101_bad_app", false);
+        let broken = rewrite_f101_soc(&soc, tmp.path(), "f101_bad_app_broken", |dir| {
+            let mut app = f101_app_image(0x2000);
+            app[F101_APP_RECORD + 8] ^= 0xFF;
+            fs::write(dir.join("app.img"), app).unwrap();
+        });
+        let out = tmp.path().join("out.bin");
+        let err = cmd_fota_build(&broken, None, Some(out.to_str().unwrap()), None, false, false, &OutputFormat::Text)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("UFW1 负载 CRC"), "expected app record error, got: {err}");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn f101_fota_rejects_missing_upgrade_partition() {
+        let tmp = tempdir().unwrap();
+        let soc = make_f101_soc(tmp.path(), "f101_no_upgrade", false);
+        let broken = rewrite_f101_soc(&soc, tmp.path(), "f101_no_upgrade_rewrite", |dir| {
+            let path = dir.join("partitions.json");
+            let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            value["partitions"].as_object_mut().unwrap().remove("upgrade");
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        });
+        let out = tmp.path().join("out.bin");
+        let err = cmd_fota_build(&broken, None, Some(out.to_str().unwrap()), None, false, false, &OutputFormat::Text)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("upgrade 分区"), "expected upgrade partition error, got: {err}");
+    }
 }
