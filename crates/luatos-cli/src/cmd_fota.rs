@@ -998,10 +998,21 @@ pub fn cmd_fota_build(
             print_result(format, chip, new_soc, None, &[(&out_path, size)])?;
         }
 
+        ChipFamily::F101 => {
+            if old_soc.is_some() {
+                log::warn!("--old is ignored for F101S3/F101S4: OTA2 包不支持差分，请省略 --old");
+            }
+            let default_name = if script_only { "f101_script_fota.bin" } else { "f101_fota.bin" };
+            let out_path: PathBuf = output.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default_name));
+            build_f101_fota(new_soc, &out_path, script_only)?;
+            let size = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+            print_result(format, chip, new_soc, None, &[(&out_path, size)])?;
+        }
+
         // 其余族不支持 FOTA
-        ChipFamily::Air6201 | ChipFamily::Esp32c3 | ChipFamily::Esp32s3 | ChipFamily::F101 | ChipFamily::Unknown => bail!(
+        ChipFamily::Air6201 | ChipFamily::Esp32c3 | ChipFamily::Esp32s3 | ChipFamily::Unknown => bail!(
             "FOTA not supported for chip '{chip}'. \
-             Supported: EC7xx/EC618/Air8000 (differential), Air1601/Air1602/CCM4211 (full or --script-only), Air8101/BK72XX (new-format full or --script-only), Air6208/XT804 (full), Air724UG/RDA8910 (full or --script-only), Air8609W/D126 (LFTA full or --script-only)."
+             Supported: EC7xx/EC618/Air8000 (differential), Air1601/Air1602/CCM4211 (full or --script-only), Air8101/BK72XX (new-format full or --script-only), Air6208/XT804 (full), Air724UG/RDA8910 (full or --script-only), Air8609W/D126 (LFTA full or --script-only), F101S3/F101S4 (OTA2 full or --script-only)."
         ),
     }
 
@@ -1054,6 +1065,30 @@ fn lfota_package(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
         out.extend_from_slice(data);
     }
     out
+}
+
+fn build_f101_fota(new_soc: &str, out_path: &Path, script_only: bool) -> Result<()> {
+    let mut archive = luatos_soc::SocArchive::open(new_soc).with_context(|| format!("打开 F101 固件包失败: {new_soc}"))?;
+    let package = luatos_soc::F101Package::load(&mut archive).context("解析 F101 固件包失败")?;
+    let artifact = luatos_soc::f101_ota::build_f101_ota_from_package(&package, &mut archive, script_only, true)?;
+    fs::write(out_path, &artifact.bytes).with_context(|| format!("写入 F101 OTA 包失败: {}", out_path.display()))?;
+    log::info!(
+        "F101 OTA 包: {} 字节, {} 个条目, package_md5={}",
+        artifact.bytes.len(),
+        artifact.entries.len(),
+        artifact.package_md5
+    );
+    for entry in &artifact.entries {
+        log::info!(
+            "  {}: raw={} stored={} codec={} md5={}",
+            entry.name,
+            entry.raw_len,
+            entry.stored_len,
+            entry.codec,
+            entry.raw_md5
+        );
+    }
+    Ok(())
 }
 
 fn print_result(format: &OutputFormat, chip: &str, new_soc: &str, old_soc: Option<&str>, outputs: &[(&Path, u64)]) -> anyhow::Result<()> {
@@ -1501,5 +1536,131 @@ exit 0
         let result = cmd_fota_build(&new_soc, Some(&old_soc), Some(out.to_str().unwrap()), Some(&dtools), false, false, &OutputFormat::Text);
         let err = result.unwrap_err().to_string();
         assert!(err.contains("升级包太大"), "expected size error, got: {err}");
+    }
+
+    const F101_APP_HEADER_SIZE: usize = 0x1000;
+    const F101_APP_RECORD: usize = 0x100;
+    const F101_APP_COMMIT_RECORD: usize = 0x200;
+
+    fn f101_app_image(payload_len: usize) -> Vec<u8> {
+        let payload: Vec<u8> = (0..payload_len).map(|index| (index * 29 + 7) as u8).collect();
+        let mut image = vec![0xFFu8; F101_APP_HEADER_SIZE];
+        image[0..4].copy_from_slice(&0x4452_4146u32.to_le_bytes()); // "FARD"
+        image[4..8].copy_from_slice(&2u32.to_le_bytes());
+        image[8..12].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+        image[12..16].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        image[16..32].fill(0);
+        image.extend_from_slice(&payload);
+        let payload_crc = crc32fast::hash(&payload);
+        image[F101_APP_RECORD..F101_APP_RECORD + 4].copy_from_slice(b"UFW1");
+        image[F101_APP_RECORD + 4..F101_APP_RECORD + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        image[F101_APP_RECORD + 8..F101_APP_RECORD + 12].copy_from_slice(&payload_crc.to_le_bytes());
+        let mut header_crc_input = Vec::new();
+        header_crc_input.extend_from_slice(&image[..32]);
+        header_crc_input.extend_from_slice(&image[F101_APP_RECORD..F101_APP_RECORD + 12]);
+        image[F101_APP_RECORD + 12..F101_APP_RECORD + 16].copy_from_slice(&crc32fast::hash(&header_crc_input).to_le_bytes());
+        image[F101_APP_COMMIT_RECORD..F101_APP_COMMIT_RECORD + 4].copy_from_slice(b"UOK1");
+        image
+    }
+
+    fn make_f101_soc(tmp: &std::path::Path, name: &str, with_script: bool) -> String {
+        let dir = tmp.join(format!("{name}_dir"));
+        fs::create_dir_all(&dir).unwrap();
+        let partitions = serde_json::json!({
+            "firmware_type": 101,
+            "flash_size": "0x1000000",
+            "erase_size": "0x1000",
+            "psram_base": "0x40000000",
+            "psram_size": "0x1000000",
+            "partitions": {
+                "bootloader": {"offset": "0x000000", "size": "0x020000"},
+                "app": {"offset": "0x020000", "size": "0x380000"},
+                "script": {"offset": "0x3A0000", "size": "0x380000"},
+                "upgrade": {"offset": "0x720000", "size": "0x500000"},
+                "littlefs": {"offset": "0xC20000", "size": "0x3D0000"},
+                "kv": {"offset": "0xFF0000", "size": "0x010000"},
+            }
+        });
+        let info = serde_json::json!({
+            "version": 1,
+            "chip": {"type": "f101s3", "ram": {"total": 16384, "sys": 1024, "lua": 512}},
+            "rom": {
+                "file": "app.img",
+                "fs": {"script": {"offset": "3a0000", "size": 3584, "type": "luadb"}},
+                "version-bsp": "V1001"
+            },
+            "script": {"file": "script.bin", "lua": "5.3", "bitw": 64, "use-luac": true, "use-debug": true},
+            "user": {"log_br": "115200", "type": "soc"},
+            "download": {"app_addr": "20000", "script_addr": "3a0000"}
+        });
+        fs::write(dir.join("info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        fs::write(dir.join("partitions.json"), serde_json::to_vec(&partitions).unwrap()).unwrap();
+        fs::write(dir.join("bootloader.bin"), vec![0xA5u8; 0x400]).unwrap();
+        fs::write(dir.join("app.img"), f101_app_image(0x2000)).unwrap();
+        if with_script {
+            fs::write(dir.join("script.bin"), b"f101-script-image").unwrap();
+        }
+        let soc = tmp.join(format!("{name}.soc"));
+        luatos_soc::pack_soc(&dir, &soc.to_string_lossy()).unwrap();
+        soc.to_string_lossy().to_string()
+    }
+
+    fn f101_entry_names(package: &[u8]) -> Vec<String> {
+        let count = u16::from_le_bytes(package[8..10].try_into().unwrap()) as usize;
+        (0..count)
+            .map(|index| {
+                let base = 64 + index * 64;
+                let name = &package[base..base + 16];
+                let end = name.iter().position(|byte| *byte == 0).unwrap_or(16);
+                String::from_utf8(name[..end].to_vec()).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn f101_fota_full_builds_app_package() {
+        let tmp = tempdir().unwrap();
+        let soc = make_f101_soc(tmp.path(), "f101_full", false);
+        let out = tmp.path().join("f101_fota.bin");
+        cmd_fota_build(&soc, None, Some(out.to_str().unwrap()), None, false, false, &OutputFormat::Text).unwrap();
+
+        let package = fs::read(&out).unwrap();
+        assert_eq!(&package[0..4], b"OTA2");
+        assert_eq!(u16::from_le_bytes(package[4..6].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(package[12..16].try_into().unwrap()) as usize, package.len());
+        assert_eq!(f101_entry_names(&package), vec!["app"]);
+        let entry = &package[64..128];
+        assert_eq!(entry[16], 2, "默认 zlib 压缩");
+        assert_eq!(u32::from_le_bytes(entry[28..32].try_into().unwrap()) as usize, f101_app_image(0x2000).len());
+    }
+
+    #[test]
+    fn f101_fota_includes_script_when_package_has_one() {
+        let tmp = tempdir().unwrap();
+        let soc = make_f101_soc(tmp.path(), "f101_script", true);
+        let out = tmp.path().join("f101_fota.bin");
+        cmd_fota_build(&soc, None, Some(out.to_str().unwrap()), None, false, false, &OutputFormat::Text).unwrap();
+        assert_eq!(f101_entry_names(&fs::read(&out).unwrap()), vec!["app", "script"]);
+    }
+
+    #[test]
+    fn f101_fota_script_only_requires_script_image() {
+        let tmp = tempdir().unwrap();
+        let soc = make_f101_soc(tmp.path(), "f101_no_script", false);
+        let out = tmp.path().join("out.bin");
+        let err = cmd_fota_build(&soc, None, Some(out.to_str().unwrap()), None, false, true, &OutputFormat::Text)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("script.bin"), "expected script hint, got: {err}");
+    }
+
+    #[test]
+    fn f101_fota_script_only_from_old_package() {
+        let tmp = tempdir().unwrap();
+        let soc = make_f101_soc(tmp.path(), "f101_old_script", true);
+        let out = tmp.path().join("out.bin");
+        cmd_fota_build(&soc, None, Some(out.to_str().unwrap()), None, false, true, &OutputFormat::Text).unwrap();
+        let package = fs::read(&out).unwrap();
+        assert_eq!(f101_entry_names(&package), vec!["script"]);
     }
 }

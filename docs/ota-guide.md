@@ -16,11 +16,14 @@ OTA（Over-The-Air，空中升级）是 LuatOS 模组固件远程升级的核心
 │  ├── EC7xx / Air8000 → 差分FOTA (FotaToolkit + Rust)      │
 │  ├── Air1601 / CCM4211 → 全量FOTA (纯Rust) / --script-only│
 │  ├── Air8101 / BK72XX → 新格式全量/脚本FOTA (纯Rust)       │
+│  ├── F101S3 / F101S4 → OTA2全量/脚本FOTA (纯Rust)          │
 │  └── Air6208 / XT804  → 全量FOTA (air101_flash)           │
 ├───────────────────────────────────────────────────────────┤
 │  库层: luatos-soc/src/ota.rs                              │
 │  ├── lzma_compress_file()   → LZMA分块压缩                │
 │  └── assemble_ota_package() → OTA包组装                   │
+│  luatos-soc/src/f101_ota.rs                               │
+│  └── build_f101_ota_from_package() → OTA2 包 + FARD 校验  │
 └───────────────────────────────────────────────────────────┘
 ```
 
@@ -40,9 +43,9 @@ luatos-cli fota build --new <新固件.soc> [--old <旧固件.soc>] [--output <�
 |------|------|------|
 | `--new` | 是 | 新固件 `.soc` 文件路径 |
 | `--old` | 否 | 旧固件 `.soc` 文件路径（提供时为差分FOTA，否则为全量FOTA） |
-| `-o` `--output` | 否 | 输出路径，默认按芯片生成（如 `<芯片名>_fota.sota` / `bk72xx_fota.bin`） |
+| `-o` `--output` | 否 | 输出路径，默认按芯片生成（如 `<芯片名>_fota.sota` / `bk72xx_fota.bin` / F101 `f101_fota.bin`） |
 | `--fota-toolkit` | 否 | `FotaToolkit.exe` 路径（仅差分FOTA需要，默认自动搜索） |
-| `--script-only` | 否 | 生成仅脚本的升级包（EC7xx/Air8000、CCM4211、BK72XX 支持） |
+| `--script-only` | 否 | 生成仅脚本的升级包（EC7xx/Air8000、CCM4211、BK72XX、F101 支持；F101 要求包内含 `script.bin`） |
 | `--force-par` | 否 | EC7xx/Air8000 差分 FOTA：关闭自动回落，强制调用 FotaToolkit 生成差分包 |
 
 ### 使用示例
@@ -73,9 +76,29 @@ luatos-cli fota build --new air8101_v1.0.soc -o air8101_full_fota.bin
 # Air8101(BK72XX) 新格式脚本 FOTA
 luatos-cli fota build --new air8101_v1.0.soc --script-only -o air8101_script_fota.bin
 
+# F101S3 / F101S4 OTA2 全量包（默认打包 app，旧包带 script.bin 时一起打包）
+luatos-cli fota build --new LuatOS-SoC_V1001_F101S4_101.soc -o f101_fota.bin
+
+# F101 OTA2 仅脚本包（固件包必须含 script.bin）
+luatos-cli fota build --new old_f101_with_script.soc --script-only -o f101_script_fota.bin
+
 # 指定输出文件名
 luatos-cli fota build --new firmware.soc --output upgrade.sota
 ```
+
+### F101 OTA2 格式
+
+F101 使用 OTA2 包格式，`fota build` 的输出可以直接交给应用侧 `fota` 库写入 upgrade 暂存区：
+
+- 64 字节包头（`OTA2`、version=2、条目数、整包长度、头 CRC32、整包 MD5）
+- 1..64 条 64 字节条目（目标名、codec、payload offset/length、raw length、raw MD5）
+- payload：每条目原始字节或 zlib(RFC1950) 流，默认 zlib level 9
+
+条目名只接受 `app` / `script` / `kv` / `littlefs`；`bootloader` 与 `upgrade` 由设备端拒绝。
+默认写 `app`，归档里有 `script.bin` 时再写 `script`。新固件包不带脚本镜像，
+因此 `--script-only` 会明确报错而不是生成空包。打包前会按设备端规则校验 app 的
+FARD v2 头、UFW1/UOK1 提交记录、负载 CRC 与 app 分区容量；整包还要放得进
+`upgrade` 分区减去元数据扇区后的暂存区（`partitions.json` 的 `upgrade.size - erase_size`）。
 
 ### EC7xx 差分 FOTA 自动回落
 
@@ -118,6 +141,8 @@ luatos-cli fota build --new v2.0.soc --old v1.0.soc --force-par
 | | **仅脚本升级** | `--script-only`：仅压缩脚本分区，跳过 ROM，适合 Lua 热更新 |
 | **Air8101 / BK72XX** | 新格式全量FOTA | 纯Rust：CP/AP/Script 合成 RBL 载荷 → 固定 gzip 头 + AES256-CBC → 输出 `.bin` |
 | | 新格式脚本升级 | `--script-only`：1KB 头 + BK CRC16 脚本块（仅新格式） |
+| **F101S3 / F101S4** | OTA2 全量FOTA | 纯Rust：`app` + 包内 `script.bin`（可选）→ OTA2 包头/条目/zlib → 输出 `.bin` |
+| | OTA2 脚本升级 | `--script-only`：只打包 `script.bin`，要求固件包内含脚本镜像 |
 | **Air6208 / XT804** | 全量FOTA | `air101_flash.exe` 生成镜像 → 剥离 secboot 头 → 输出 |
 
 ---
@@ -272,12 +297,29 @@ cargo test -p luatos-soc
 
 ---
 
+### `luatos_soc::f101_ota::build_f101_ota_from_package()`
+
+生成 F101S3/F101S4 的 OTA2 升级包。
+
+```rust
+pub fn build_f101_ota_from_package(
+    package: &F101Package,
+    archive: &mut SocArchive,
+    script_only: bool,
+    compress: bool,
+) -> Result<F101OtaPackage>
+```
+
+返回的 `F101OtaPackage` 含整包字节、`package_md5` 与逐条目信息（raw/stored 长度、codec、raw MD5）。
+app 条目会校验 FARD v2 头、UFW1/UOK1 记录、负载/头 CRC 与分区容量。
+
 ## 源码参考
 
 | 文件 | 说明 |
 |------|------|
 | [crates/luatos-cli/src/cmd_fota.rs](../crates/luatos-cli/src/cmd_fota.rs) | CLI 命令层：`cmd_fota_build()` 入口，工具自动发现，芯片分派逻辑 |
 | [crates/luatos-soc/src/ota.rs](../crates/luatos-soc/src/ota.rs) | OTA 库层：`lzma_compress_file()`、`assemble_ota_package()` 及 LZMA 块压缩核心 |
+| [crates/luatos-soc/src/f101_ota.rs](../crates/luatos-soc/src/f101_ota.rs) | F101 OTA2 库层：`build_f101_ota_from_package()`、包组装与 FARD/UFW1/UOK1 校验 |
 | [docs/air8101-fota-format.md](./air8101-fota-format.md) | Air8101/BK72XX 新格式 FOTA 结构与字段定义 |
 | [crates/luatos-soc/Cargo.toml](../crates/luatos-soc/Cargo.toml) | 依赖声明：`crc32fast`、`flate2`、`aes/cbc`、`md-5` |
 

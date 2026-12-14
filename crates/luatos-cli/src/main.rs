@@ -796,7 +796,7 @@ enum DeviceCommands {
 
 #[derive(Subcommand)]
 enum FotaCommands {
-    /// Build a FOTA update package (.sota) from one or two .soc files
+    /// Build a FOTA update package (.sota/.bin) from one or two .soc files
     Build {
         /// New firmware .soc file
         #[arg(long)]
@@ -804,13 +804,13 @@ enum FotaCommands {
         /// Old firmware .soc file (differential FOTA; omit for full FOTA)
         #[arg(long)]
         old: Option<String>,
-        /// Output .sota file path (default: <chip>_fota.sota)
+        /// Output file path (default: <chip>_fota.sota; F101: f101_fota.bin / f101_script_fota.bin)
         #[arg(short, long)]
         output: Option<String>,
         /// Path to FotaToolkit.exe (auto-detected if omitted)
         #[arg(long)]
         fota_toolkit: Option<String>,
-        /// Build a script-only FOTA package (EC7xx/Air8000, Air1601/Air1602/Air1603/Air1604/CCM4211, BK72XX, Air8609W/D126)
+        /// Build a script-only FOTA package (EC7xx/Air8000, Air1601/Air1602/Air1603/Air1604/CCM4211, BK72XX, Air8609W/D126, F101S3/F101S4)
         #[arg(long)]
         script_only: bool,
         /// 强制走差分 FOTA（关闭"底层固件相同自动回落脚本包"）

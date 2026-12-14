@@ -362,7 +362,7 @@ fn f101_flash_partition(
     // 参数 → 包 → 硬件：任何配置/包错误都先于打开串口报出。
     anyhow::ensure!(
         matches!(op, "script" | "flash-fs" | "clear-fs" | "clear-kv"),
-        "F101 不支持 '{op}'：可用 flash script / flash-fs / clear-fs / clear-kv；flash-res、flash test、raw、dump 与 FOTA 本次不支持"
+        "F101 不支持 '{op}'：可用 flash script / flash-fs / clear-fs / clear-kv；flash-res、flash test、raw、dump 不支持，FOTA 请用 fota build 生成升级包"
     );
     let options = reset.f101_options(port);
     options.validate().context("F101 参数校验失败")?;

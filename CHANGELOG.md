@@ -6,6 +6,12 @@ All notable changes to this project will be documented in this file.
 
 ### 新增
 
+#### F101S3 / F101S4 FOTA
+
+- `fota build` 新增 F101 OTA2 升级包（与设备端 OTA2 格式一致）：默认打包 `app`，归档内带 `script.bin` 时一起打包；`--script-only` 只打脚本，要求固件包内含脚本镜像，否则明确报错。
+- 打包前按设备端规则校验 `app.img` 的 FARD v2 头、UFW1/UOK1 提交记录、负载/头 CRC、PSRAM 型号字段与 app 分区容量；整包长度按 `partitions.json` 的 `upgrade.size - erase_size` 限制。条目名只允许 `app`/`script`/`kv`/`littlefs`。
+- F101 不支持差分 FOTA：`--old` 只打印警告并忽略。实现位于 `luatos-soc/src/f101_ota.rs`，产物默认 `f101_fota.bin` / `f101_script_fota.bin`。
+
 #### Air8101 备份
 
 - Air8101 的 `flash dump --baud` 可指定读回波特率；Windows CH340 默认保持 115200，显式提速仍使用最多 255 字节的小包。备份在确认切速后才开始读取，并保留 Flash 写保护。

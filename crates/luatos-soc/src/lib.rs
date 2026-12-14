@@ -10,6 +10,7 @@ pub mod binpkg_diff;
 mod chip;
 pub mod combine;
 pub mod f101;
+pub mod f101_ota;
 mod info;
 pub mod ota;
 pub mod pack;

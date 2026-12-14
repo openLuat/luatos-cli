@@ -505,7 +505,7 @@ CRC16: Modbus 反射多项式 0xA001，初值 0
 - **不支持任意地址写/读**：`flash raw`、`flash dump` 对 F101 明确拒绝；FEL 也不提供任意地址写 NOR 的入口。
 - **不支持 `flash flash-res`**：`res` 只能通过库 API `luatos_flash::f101::write_partition(..., "res", ...)` 显式传镜像来写（需要 `MAINTENANCE`）；workflow 与 CLI 都没有写 `res` 的命令入口；六段布局里没有 `res` 条目，完整 `flash run` 也不写它。
 - **不支持 `flash test`**：闭环测试路径未接入，刷完请用 `log view` 单独抓日志。
-- **不支持 FOTA**：`fota build` 对 F101 直接报错。
+- **FOTA 走独立命令**：`fota build` 生成 OTA2 升级包（默认 `app`，包内有 `script.bin` 时一起打包；`--script-only` 只打脚本），不支持差分。刷机命令本身不写 upgrade 分区；设备侧 `fota` 库把包写进 upgrade 并写 FOM2 元数据，Bootloader 下次启动时应用。
 - **不使用 `HASHFW`**：`F101CTL` 已停用，它既不是启动证据也不是失败原因。
 - **禁止 PD5**：PD5/DOWN 既不是 EN 也不是 FEL，任何流程都不得操作。
 - 单应用槽，没有断电自动回滚；写应用过程掉电需重新执行 UART 更新。Bootloader 损坏时，S3/S4 都可以再用 USB FEL 重刷（需要能进入 FEL：控制器 CH EN/FEL 序列，或人工按住 FEL 上电）；两条通道都失败时按提示「按住 FEL 上电」恢复。
