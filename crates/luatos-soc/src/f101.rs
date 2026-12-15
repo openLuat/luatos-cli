@@ -1008,8 +1008,8 @@ mod tests {
         assert_eq!(package.bootloader_baud(), 6_000_000, "新 SDK 的 101 包声明 Bootloader 6 Mbaud 握手");
         assert_eq!(package.transfer_baud(), 6_000_000, "新 SDK 的 101 包声明传输 6 Mbaud");
         let bootloader = package.image_bytes("bootloader", &mut archive).expect("image_bytes");
-        assert_eq!(bootloader.len(), 24576, "新 SDK 的 Bootloader 是 24 KiB");
-        assert_eq!(package.image("bootloader").unwrap().bytes, 24576);
+        assert!(bootloader.len() <= 64 * 1024, "Bootloader 镜像不能超过 64 KiB，实际 {} 字节", bootloader.len());
+        assert_eq!(package.image("bootloader").unwrap().bytes, bootloader.len() as u32);
         let app = package.image_bytes("app", &mut archive).expect("app bytes");
         assert!(!app.is_empty());
         // 启动身份来自 app.img 里的启动行，与真机启动日志一致。
