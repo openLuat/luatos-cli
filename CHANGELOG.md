@@ -112,7 +112,7 @@ All notable changes to this project will be documented in this file.
 
 #### Windows 发布包
 
-- 适配 Rust 1.100 新增的构建脚本输出目录层级，确保随包 FFmpeg 复制到发布目录的 `tools/ffmpeg`，并兼容旧版 Cargo 布局。
+- 适配 Rust 1.100 新增的构建脚本输出目录层级，确保随包 FFmpeg 复制到发布目录的 `tools/ffmpeg`，并兼容旧版 Cargo 布局；Release 工作流统一使用 UTF-8，修复 Windows runner 的中文输出编码错误。
 
 ### 移除
 
