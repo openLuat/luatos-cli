@@ -113,6 +113,7 @@ All notable changes to this project will be documented in this file.
 #### Windows 发布包
 
 - 适配 Rust 1.100 新增的构建脚本输出目录层级，确保随包 FFmpeg 复制到发布目录的 `tools/ffmpeg`，并兼容旧版 Cargo 布局；Release 工作流统一使用 UTF-8，修复 Windows runner 的中文输出编码错误。
+- Linux x64 改用固定源码构建的 FFmpeg 8.1.3，修复旧静态构建处理 MPEG-2 时段错误；Windows ARM64 的 CLI 保持原生，随包 FFmpeg 改用经完整 HZV 验证的 x64 精简版并通过系统仿真运行，规避第三方 ARM64 构建的访问冲突。
 
 ### 移除
 

@@ -36,7 +36,7 @@ jobs:
 
       - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config nasm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -52,9 +52,25 @@ jobs:
           key: release-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Prepare bundled FFmpeg
+        if: matrix.target != 'x86_64-unknown-linux-gnu' && matrix.target != 'aarch64-pc-windows-msvc'
         # 下载只发生在构建期，程序使用时无需网络或源码仓库。
         # prepare 会校验锁定的 SHA256，并保留第三方许可证与来源声明。
         run: python scripts/prepare_ffmpeg.py --target ${{ matrix.target }}
+
+      - name: Prepare bundled FFmpeg (Windows ARM64)
+        if: matrix.target == 'aarch64-pc-windows-msvc'
+        run: |
+          python scripts/prepare_ffmpeg.py --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force "vendor/ffmpeg/${{ matrix.target }}" | Out-Null
+          Copy-Item -Recurse "vendor/ffmpeg/x86_64-pc-windows-msvc/*" "vendor/ffmpeg/${{ matrix.target }}/"
+
+      - name: Build bundled FFmpeg (Linux x64)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          python scripts/build_hzv_ffmpeg.py
+          mkdir -p vendor/ffmpeg/${{ matrix.target }}
+          cp -R target/ffmpeg-minimal/result/bin vendor/ffmpeg/${{ matrix.target }}/
+          cp target/ffmpeg-minimal/result/FFmpeg-*.txt vendor/ffmpeg/${{ matrix.target }}/
 
       - name: Compile release
         run: cargo build --release --target ${{ matrix.target }}
