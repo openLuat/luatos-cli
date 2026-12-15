@@ -65,6 +65,8 @@ jobs:
           mkdir dist
           Copy-Item "target/${{ matrix.target }}/release/luatos-cli.exe" "dist/"
           Copy-Item -Recurse "target/${{ matrix.target }}/release/tools" "dist/tools"
+          & "dist/tools/ffmpeg/bin/ffmpeg.exe" -hide_banner -nostdin -i scripts/testdata/hzv-source.mp4 2>&1 | Write-Output
+          Write-Output "FFmpeg exit code: $LASTEXITCODE"
           python scripts/smoke_hzv_bundle.py --bin dist/luatos-cli.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path "dist/*" -DestinationPath "luatos-cli-${{ matrix.target }}.zip"
@@ -75,6 +77,7 @@ jobs:
           mkdir dist
           cp target/${{ matrix.target }}/release/luatos-cli dist/
           cp -R target/${{ matrix.target }}/release/tools dist/tools
+          dist/tools/ffmpeg/bin/ffmpeg -hide_banner -nostdin -i scripts/testdata/media/mpeg2.ts || true
           python scripts/smoke_hzv_bundle.py --bin dist/luatos-cli
           tar czf luatos-cli-${{ matrix.target }}.tar.gz -C dist .
 
