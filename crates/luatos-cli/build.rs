@@ -1,3 +1,7 @@
+fn find_profile_dir<'a>(out: &'a std::path::Path, profile: &str) -> Option<&'a std::path::Path> {
+    out.ancestors().find(|path| path.file_name().and_then(|name| name.to_str()) == Some(profile))
+}
+
 fn main() {
     bundle_ffmpeg().expect("复制随包 FFmpeg 失败");
 }
@@ -27,11 +31,32 @@ fn bundle_ffmpeg() -> std::io::Result<()> {
         ));
     }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let profile = out.ancestors().nth(3).expect("Cargo OUT_DIR 布局无效");
+    let profile_name = std::env::var("PROFILE").expect("Cargo PROFILE 未设置");
+    let profile = find_profile_dir(&out, &profile_name).expect("Cargo OUT_DIR 布局无效");
     let destination = profile.join("tools/ffmpeg");
     std::fs::create_dir_all(destination.join("bin"))?;
     for relative in [binary, "FFmpeg-LICENSE.txt", "FFmpeg-README.txt"] {
         std::fs::copy(source.join(relative), destination.join(relative))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn 从当前_cargo_布局定位_profile_目录() {
+        let out = Path::new(r"target\x86_64-pc-windows-msvc\release\build\luatos-cli\409e56bf111aaab8\out");
+        let profile = Path::new(r"target\x86_64-pc-windows-msvc\release");
+        assert_eq!(find_profile_dir(out, "release"), Some(profile));
+    }
+
+    #[test]
+    fn 兼容旧_cargo_布局() {
+        let out = Path::new(r"target\x86_64-pc-windows-msvc\release\build\luatos-cli-409e56bf111aaab8\out");
+        let profile = Path::new(r"target\x86_64-pc-windows-msvc\release");
+        assert_eq!(find_profile_dir(out, "release"), Some(profile));
+    }
 }
